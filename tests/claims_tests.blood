@@ -1,0 +1,56 @@
+namespace vein
+
+test "claims survive a fresh scan and cannot release another owner or a manual lock" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-claim")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        let path = temp.join("topic")?
+        assert create_tree(scan(repo)[0], "topic", path).is_empty()
+        let t = read_trees(repo)[1].clone()
+        assert set_claim(t, "job-7", .Claim)?.changed
+        assert !set_claim(t, "job-7", .Claim)?.changed
+        assert scan(repo)[1].owner() == "job-7"
+        for action in [ClaimAction.Claim, ClaimAction.Release] {
+            assert (try set_claim(t, "job-8", action)) is .Err(e) && e.code == "claimed"
+        }
+        assert (try plan_removal(t)) is .Err(e) && e.code == "claimed"
+        assert set_claim(t, "job-7", .Release)?.changed
+        assert !set_claim(t, "job-7", .Release)?.changed
+        assert ok(git(repo, ["worktree", "lock", "--reason", "external", path.clone()])?)
+        assert (try set_claim(t, "job-7", .Release)) is .Err(e) && e.code == "locked"
+        assert read_trees(repo)[1].lock == .Some("external")
+    }
+}
+
+test "ownership labels round trip through porcelain without ambiguous separators" (seed: u64, mut tape: std.Tape) {
+    let id = "agent-$seed/"
+    for _ in 0..tape.pick(65) { id.push_scalar(tape.pick(128).to_u32()) }
+    let label = if valid_owner(id) { id.clone() } else { "agent-$seed" }
+    let rows = parse_trees("worktree /repo\0\0worktree /link\0locked vein:$label\0\0")
+    assert rows.len() == 2 && rows[1].owner() == label
+}
+
+test "swapping two linked gitfiles cannot redirect a claim or removal" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-link")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        let a = temp.join("link A")?
+        let b = temp.join("link B")?
+        let primary = checkout(repo)?
+        assert create_tree(primary, "a", a).is_empty()
+        assert create_tree(primary, "b", b).is_empty()
+        let t = checkout(a)?
+        let receipt = plan_removal(t)?
+        std.sys.write_text(std.path.join(a, ".git"), std.sys.Fs.read_text(std.path.join(b, ".git"))?)?
+        assert (try set_claim(t, "new", .Claim)).is_err()
+        assert (try remove_checked(t, receipt)).is_err()
+        assert (try checkout(a)).is_err()
+        for row in read_trees(repo) { assert !row.locked() }
+    }
+}

@@ -1,0 +1,87 @@
+namespace vein
+
+fn same_checkouts(before: Vec<Tree>, after: Vec<Tree>) -> bool {
+    if before.len() != after.len() { return false }
+    for i in 0..before.len() {
+        let old = before[i]
+        let new = after[i]
+        if old.path != new.path || old.branch != new.branch || old.head != new.head ||
+            old.location != new.location || old.lock != new.lock { return false }
+    }
+    true
+}
+
+priv fn comparison_rows(selected: Tree, paths: Vec<str>, mut report: OverlapReport) -> Vec<Tree>
+    needs { std.sys.Fs, std.sys.Process } {
+    for path in paths {
+        if !valid_overlap_path(path) { report.skip(path, "invalid_path"); return [] }
+    }
+    let trees = read_trees(selected.repo)
+    if trees.is_empty() { report.skip(selected.path, "registry_unavailable"); return [] }
+    let found = false
+    for row in trees {
+        if row.path == selected.path && row.repo == selected.repo && row.branch == selected.branch &&
+            row.head == selected.head && row.lock == selected.lock && row.location is .Present { found = true }
+    }
+    if !found { report.skip(selected.path, "checkout_changed"); return [] }
+    report.worktrees = trees.len()
+    trees
+}
+
+priv fn verify_comparison(repo: str, trees: Vec<Tree>, mut report: OverlapReport) needs { std.sys.Process, std.sys.Fs } {
+    if !same_checkouts(trees, read_trees(repo)) {
+        report = OverlapReport { all: report.all }
+        report.skip(repo, "registry_changed")
+    }
+}
+
+// The selected checkout is the reference. With explicit paths, include work
+// that would overlap a planned edit even if this checkout is still clean.
+fn overlap(selected: Tree, paths: Vec<str>) -> OverlapReport needs { std.sys.Process, std.sys.Fs } {
+    let report = OverlapReport {}
+    let trees = comparison_rows(selected, paths, mut report)
+    if trees.len() < 2 { return report }
+    let here = read_overlap(selected, paths)
+    if !here.issue.is_empty() { report.skip(selected.path, here.issue) }
+    for row in trees {
+        if row.path == selected.path { continue }
+        let peer = read_overlap(row, paths)
+        if !peer.issue.is_empty() { report.skip(row.path, peer.issue) }
+        let first = report.hits.len()
+        compare_peer(mut report, here, peer)
+        if !paths.is_empty() { planned_paths(mut report, here, peer, paths, first) }
+    }
+    verify_comparison(selected.repo, trees, mut report)
+    report
+}
+
+// Compare the upper triangle in registry order. A coordinator can be in a
+// clean checkout. Each peer's live files and claims are read only once.
+// Committed paths still depend on the merge base of each specific pair.
+fn overlap_all(selected: Tree, paths: Vec<str>) -> OverlapReport needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
+    let report = OverlapReport { all: true }
+    let trees = comparison_rows(selected, paths, mut report)
+    if trees.len() < 2 { return report }
+    let reads = std.tasks.for_n_bounded(trees.len(), 4) { i => read_overlap(trees[i], paths) }
+    let parts = std.tasks.for_n_bounded(reads.len(), 4) { i =>
+        let part = OverlapReport { all: true }
+        let local = reads[i]
+        // Count each unavailable checkout once. Its Git lock and registered
+        // commit can still establish overlap with any of its siblings.
+        if !local.issue.is_empty() { part.skip(local.tree.path, local.issue) }
+        for j in i+1..reads.len() {
+            if std.tasks.scope_cancelled() { break }
+            let n = part.skipped.len()
+            compare_peer(mut part, local, reads[j])
+            if n < part.skipped.len() { part.skipped[n].compared_with = local.tree.path.clone() }
+        }
+        part
+    }
+    for part in move parts {
+        report.checked += part.checked
+        for hit in move part.hits { report.hits.push(move hit) }
+        for skip in move part.skipped { report.skipped.push(move skip) }
+    }
+    verify_comparison(selected.repo, trees, mut report)
+    report
+}

@@ -1,0 +1,67 @@
+namespace vein
+
+test "review keeps registry order and distinguishes branch history from removal blockers" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-review")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        let base = checkout(repo)?
+        let names = ["ahead", "claimed", "dirty", "ignored", "locked", "missing"]
+        for name in names { assert create_tree(base, name, temp.join(name)?).is_empty() }
+        advance(temp.join("ahead")?, "private subject")?
+        let _ = set_claim(checkout(temp.join("claimed")?)?, "task-8", .Claim)?
+        std.sys.write_text(temp.join("dirty/private.txt")?, "private value")?
+        std.sys.write_text(temp.join("ignored/.env")?, "private value")?
+        assert ok(git(repo, ["worktree", "lock", temp.join("locked")?])?)
+        std.sys.Fs.remove_tree(temp.join("missing")?)?
+        let before = read_trees(repo)
+        let options = cli.parse<Options>(["review", "--json"])?
+        let reply = review_command(options, repo)?
+        assert reply.code == 0 && !reply.out.contains("private") && !reply.out.contains(".env")
+        assert !reply.out.contains("confirm") && !reply.out.contains("disk_bytes")
+        let result = std.json.decode<Envelope<Review>>(reply.out)?
+        assert result.ok && result.command == "review" && result.data.failures.is_empty()
+        let rows = result.data.worktrees
+        assert rows.len() == names.len()
+        assert rows[0].candidate() && rows[0].checkout.branch == "ahead"
+        assert rows[0].primary is .Some(p) && p.distance is .Some(d) && d.ahead == 1
+        for i in 1..rows.len() {
+            assert !rows[i].candidate() && rows[i].checkout.branch == names[i]
+            assert rows[i].removal_blocker is .Some(b) && b.code == names[i]
+        }
+        assert rows[1].checkout.owner == "task-8" && rows[3].checkout.changes == .Some(0)
+        assert rows[5].checkout.missing && rows[5].checkout.changes.is_none()
+        assert same_checkouts(before, read_trees(repo))
+        assert std.sys.Fs.read_text(temp.join("ignored/.env")?)? == "private value"
+    }
+}
+
+test "review fails closed on a stale selection and keeps readable siblings on a partial scan" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-review")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        let a = temp.join("a")?
+        let b = temp.join("b")?
+        let base = checkout(repo)?
+        assert create_tree(base, "first", a).is_empty()
+        assert create_tree(base, "second", b).is_empty()
+        let stale = checkout(a)?
+        advance(a)?
+        let changed = review_row(stale)
+        assert !changed.candidate() && changed.unavailable.contains("checkout")
+        assert changed.removal_blocker is .Some(issue) && issue.code == "changed_checkout"
+        std.sys.write_text(std.path.join(a, ".git"), std.sys.Fs.read_text(std.path.join(b, ".git"))?)?
+        let options = cli.parse<Options>(["review", "--json"])?
+        let reply = review_command(options, repo)?
+        let result = std.json.decode<Envelope<Review>>(reply.out)?
+        assert reply.code == 3 && !result.ok && result.error is .Some(e) && e.code == "partial"
+        assert result.data.failures == [a.clone()] && result.data.worktrees.len() == 2
+        assert !result.data.worktrees[0].candidate() && result.data.worktrees[1].candidate()
+        assert result.data.worktrees[0].checkout.changes.is_none()
+    }
+}

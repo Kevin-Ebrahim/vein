@@ -1,0 +1,77 @@
+namespace vein
+
+// An advisory task label in Git's lock reason, visible to other tools and persistent
+// across crashes. Never expire it based on time or replace an unrelated Git lock.
+fn valid_owner(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for c in id.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+        if c != '-' && c != '_' && c != '.' && c != ':' && c != '/' { return false }
+    }
+    !id.starts_with("-")
+}
+
+fn Tree.owner(t: Tree) -> str {
+    let claim = t.claim()
+    move claim.owner
+}
+
+fn check_owner(owner: str) fails { Problem } {
+    if !valid_owner(owner) {
+        fail Problem { code: "invalid_owner", message: "Invalid owner label",
+            hint: "Use a short task ID like issue-42 (1–64 ASCII letters, digits or . _ / : - without a leading dash)." }
+    }
+}
+
+fn held(t: Tree) -> Problem {
+    let owner = t.owner()
+    if owner.is_empty() {
+        return Problem { code: "locked", message: "Worktree has an independent Git lock",
+            hint: "Inspect git worktree list --verbose. Vein only releases its own claims.", path: t.path.clone() }
+    }
+    Problem { code: "claimed", message: "Worktree claimed by @$owner",
+        conflict: .Some(Conflict { owner: owner.clone() }),
+        hint: "Coordinate with @$owner or choose a different branch.", path: t.path.clone() }
+}
+
+@derive(Copy)
+enum ClaimAction { Claim, Release }
+
+struct ClaimUpdate {
+    changed: bool = false,
+    claim: Claim = Claim {},
+}
+
+fn set_claim(t: Tree, owner: str, action: ClaimAction, paths: Vec<str> = []) -> ClaimUpdate needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    check_owner(owner)?
+    if t.primary() { fail Problem { code: "primary", message: "Only linked worktrees can be claimed" } }
+    let guard = writer(t.repo)?
+    defer std.sys.Fs.Lock.release(move guard)
+    let trees = read_trees(t.repo)
+    let row = registered_checkout(t, trees)?
+    let reservation = lock_directory(row.path)?
+    defer std.sys.Fs.close_quiet(move reservation)
+    let _ = linked_metadata(row)?
+    if row.locked() && row.owner() != owner { fail held(row) }
+    let claim = make_claim(owner, paths)?
+    let args: Vec<str> = match action {
+        .Claim => {
+            check_populated(row)?
+            if row.locked() { return ClaimUpdate { claim: existing_claim(row, claim)? } }
+            check_reservations(claim, trees)?
+            ["worktree", "lock", "--reason", claim.reason(), "--", row.path.clone()]
+        },
+        .Release => {
+            if !row.locked() { return ClaimUpdate {} }
+            ["worktree", "unlock", "--", row.path.clone()]
+        },
+    }
+    let result = try git(t.repo, args)
+    if result is .Ok(out) && ok(out) {
+        let fresh = revalidate(row)?
+        if action is .Claim && fresh.lock == .Some(claim.reason()) { return ClaimUpdate { changed: true, claim: move claim } }
+        if action is .Release && !fresh.locked() { return ClaimUpdate { changed: true } }
+    }
+    fail Problem { code: "claim_failed", message: "Cannot verify Git lock change",
+        hint: "Inspect the checkout before retrying.", path: row.path.clone() }
+}

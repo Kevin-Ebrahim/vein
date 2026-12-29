@@ -1,0 +1,36 @@
+namespace vein
+
+test "only the latest requested read can replace the current view" {
+    provide { std.sys.Host } {
+        let t = Tree { repo: "/repo", path: "/repo", branch: "main" }
+        let b = Browser { root: "/repo", trees: [t.clone()] }
+        filter(mut b, "")
+        let _ = b.pending.insert(0)
+        let _ = handle(mut b, .Key { code: ' ', kind: terminal.KEY_PRESS, mods: 0 })
+        let old = b.read_id
+        let _ = handle(mut b, .Key { code: 'o', kind: terminal.KEY_PRESS, mods: 0 })
+        let _ = apply_update(mut b, .Read { id: old, result: .Details { updated: t.clone(), details: Details {} } })
+        assert b.pending.contains(0) && b.mode is .Overlap && b.reading is .Some(.Overlap)
+        let app = tui.TestApp.new_mono<Msg>(44, 10)
+        app.draw { mut v => draw(b, mut v) }
+        assert app.contains("Comparing worktrees") && !app.contains("No shared paths")
+        let current = b.read_id
+        let _ = handle(mut b, .Key { code: terminal.KEY_ESCAPE, kind: terminal.KEY_PRESS, mods: 0 })
+        let _ = apply_update(mut b, .Read { id: current, result: .Overlap(OverlapReport { checked: 1 }) })
+        assert b.mode is .Browse && b.reading.is_none() && b.shared.report.checked == 0
+    }
+}
+
+test "cancelling a disk check preserves the search and discards its delayed reply" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let b = Browser { root: "/repo", query: "main", trees: [
+            Tree { repo: "/repo", path: "/repo", branch: "main" },
+        ] }
+        filter(mut b, "")
+        let _ = handle(mut b, .Key { code: 's', kind: terminal.KEY_PRESS, mods: 0 })
+        let old = b.read_id
+        press(mut b, terminal.KEY_ESCAPE)
+        let _ = apply_update(mut b, .Read { id: old, result: .Size(.Some(123)) })
+        assert b.note.is_empty() && b.query == "main"
+    }
+}

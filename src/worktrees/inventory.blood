@@ -1,0 +1,297 @@
+namespace vein
+
+struct Tree {
+    repo: str,
+    path: str,
+    branch: str = "",
+    head: str = "",
+    lock: Option<str> = .None,
+    location: Location = .Present,
+    changes: Option<u64> = .None,
+    behind: Option<bool> = .None,
+}
+
+fn Tree.name(t: Tree) -> str {
+    std.path.file_name(t.repo) ?? t.repo.clone()
+}
+
+fn Tree.primary(t: Tree) -> bool {
+    t.path == t.repo
+}
+
+fn Tree.unborn(t: Tree) -> bool {
+    t.head.is_empty() || t.head.replace("0", "").is_empty()
+}
+
+fn Tree.locked(t: Tree) -> bool {
+    t.lock.is_some()
+}
+
+fn Tree.status(t: Tree) -> str {
+    let .Some(count) = t.changes else { return "unknown" }
+    if count == 0 { "clean" } else { "$count changed" }
+}
+
+fn Tree.label(t: Tree) -> str {
+    if t.branch.is_empty() { "detached" } else { t.branch.clone() }
+}
+
+fn Tree.summary(t: Tree) -> str {
+    if !(t.location is .Present) { return t.location.label() }
+    let suffix = if t.locked() { " · locked" } else if t.behind == .Some(true) { " · behind" } else { "" }
+    "${t.status()}$suffix"
+}
+
+fn git_command(dir: str, words: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.arg(mut cmd, "--no-optional-locks")
+    for word in words { std.sys.arg(mut cmd, word) }
+    cmd
+}
+
+fn git(dir: str, words: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Process.run_status(git_command(dir, words))?
+}
+
+fn ok(out: std.sys.Output) -> bool {
+    out.status == .Code(0)
+}
+
+// -z separates fields with NUL, records with two. Never trim a pathname.
+fn parse_trees(data: str) -> Vec<Tree> {
+    let trees: Vec<Tree> = []
+    let repo = ""
+    for record in data.split("\0\0") {
+        let fields = record.split("\0")
+        if fields.is_empty() || !fields[0].starts_with("worktree ") { continue }
+        let path = fields[0][9..].clone()
+        if repo.is_empty() { repo = path.clone() }
+        if fields.contains("bare") { continue }
+        let t = Tree { repo: repo.clone(), path: path.clone() }
+        for field in fields {
+            if field.starts_with("HEAD ") { t.head = field[5..].clone() }
+            if field.starts_with("branch refs/heads/") { t.branch = field[18..].clone() }
+            if field == "locked" { t.lock = .Some("") }
+            if field.starts_with("locked ") { t.lock = .Some(field[7..].clone()) }
+            if field.starts_with("prunable") { t.location = .Missing }
+        }
+        trees.push(move t)
+    }
+    trees
+}
+
+struct Scan {
+    trees: Vec<Tree> = [],
+    failures: Vec<str> = [],
+}
+
+// Time limits apply only to inventory probes, never to a write in progress.
+fn probe(dir: str, words: Vec<str>) -> std.sys.Command {
+    let cmd = git_command(dir, words)
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    cmd
+}
+
+// Use one capture buffer, keep Git's exact bytes, and reap the group on
+// cancellation. A silent pipe may have been inherited by a grandchild.
+fn read_output(cmd: std.sys.Command) -> Option<std.sys.BytesOutput> needs { std.sys.Process } {
+    if std.tasks.scope_cancelled() { return .None }
+    let .Ok(child) = try std.sys.spawn_io(cmd, .{
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    }) else { return .None }
+    let bytes = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let exited = false
+    loop {
+        chunk.clear()
+        let wait = if exited { 0u64 } else { 50_000_000u64 }
+        match try child.read_stdout_within(mut chunk, wait) {
+            .Ok(0) => {
+                let .Ok(status) = try std.sys.IoChild.wait(move child) else { return .None }
+                return .Some(std.sys.BytesOutput { status, stdout: std.bytes.Bytes.into_vec(move bytes) })
+            },
+            .Ok(n) => {
+                if bytes.len() + n > std.sys.MAX_CAPTURE_BYTES { break }
+                bytes.push_bytes(chunk.view_of())
+            },
+            .Err(e) => {
+                if exited || !(e.kind is .TimedOut) || std.tasks.scope_cancelled() { break }
+                let .Ok(done) = try child.wait_within(0) else { break }
+                // After exit, drain only bytes already in the pipe.
+                exited = done.is_some()
+            },
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    .None
+}
+
+fn registry(dir: str) -> std.sys.Command {
+    probe(dir, ["worktree", "list", "--porcelain", "-z"])
+}
+
+fn registry_entries(dir: str, out: std.sys.BytesOutput) -> Scan needs { std.sys.Fs, std.sys.Process } {
+    let result = Scan {}
+    if out.status != .Code(0) || out.truncated || out.timed_out { return result }
+    // Refuse unrepresentable paths without confusing a real U+FFFD with lossy decoding.
+    let .Ok(data) = try std.text.from_utf8_slice(out.stdout.view_of()) else { return result }
+    if !data.ends_with("\0\0") { return result }
+    result.trees = parse_trees(data)
+    verify_locations(dir, mut result)
+    result
+}
+
+fn read_trees(dir: str) -> Vec<Tree> needs { std.sys.Process, std.sys.Fs } {
+    let .Some(out) = read_output(registry(dir)) else { return [] }
+    let result = registry_entries(dir, out)
+    move result.trees
+}
+
+fn discover(root: str, depth: u64, mut dirs: Vec<str>, mut failures: Vec<str>) needs { std.sys.Fs } {
+    let .Ok(repo) = try std.sys.Fs.exists(std.path.join(root, ".git")) else {
+        failures.push(root.clone())
+        return
+    }
+    if repo {
+        dirs.push(root.clone())
+        return
+    }
+    if depth == 0 { return }
+    let .Ok(list) = try std.sys.Fs.list_lossless(root) else {
+        failures.push(root.clone())
+        return
+    }
+    if !list.invalid.is_empty() { failures.push(root.clone()) }
+    for e in list.entries {
+        if e.kind is .Dir && !e.name.starts_with(".") && e.name != "worktrees" && e.name != "node_modules" {
+            discover(std.path.join(root, e.name), depth - 1, mut dirs, mut failures)
+        }
+    }
+}
+
+fn can_compare_primary(t: Tree, primary: Tree) -> bool {
+    !t.primary() && primary.path == t.repo && !t.unborn() && !primary.unborn()
+}
+
+// Equal commits give a definite answer without a subprocess. An unborn
+// branch or bare repository has no pair of commits to compare.
+enum Ancestry { Inapplicable, Equal, Probe(std.sys.Command) }
+
+fn ancestry(t: Tree, primary: Tree) -> Ancestry {
+    if t.branch.is_empty() || !can_compare_primary(t, primary) { return .Inapplicable }
+    if t.head == primary.head { return .Equal }
+    .Probe(probe(t.repo, ["merge-base", "--is-ancestor", t.head.clone(), primary.head.clone()]))
+}
+
+fn ancestry_result(out: std.sys.BytesOutput) -> Option<bool> {
+    if out.timed_out || out.truncated { return .None }
+    match out.status {
+        .Code(0) => .Some(true),
+        .Code(1) => .Some(false),
+        _ => .None,
+    }
+}
+
+// Input order is stable even when Git finishes out of order. A failed slot
+// cannot discard another repo's results. A failed window leaves all slots unknown.
+fn run_queries(queries: Vec<std.sys.Command>) -> Vec<std.sys.BytesOutput> needs { std.sys.Process } {
+    std.sys.run_capture_batch(queries, 4) ?? []
+}
+
+@derive(Copy)
+struct Checks {
+    row: u64,
+    status: u64,
+    compare: Option<u64> = .None,
+}
+
+fn check_rows(mut result: Scan) needs { std.sys.Process } {
+    let queries: Vec<std.sys.Command> = []
+    let checks: Vec<Checks> = []
+    let primary = 0u64
+    for i in 0..result.trees.len() {
+        let t = result.trees[i]
+        if t.repo != result.trees[primary].repo { primary = i }
+        if !(t.location is .Present) { continue }
+        let check = Checks { row: i, status: queries.len() }
+        queries.push(status_probe(t.path))
+        match ancestry(t, result.trees[primary]) {
+            .Inapplicable => result.trees[i].behind = .None,
+            .Equal => result.trees[i].behind = .Some(false),
+            .Probe(cmd) => {
+                check.compare = .Some(queries.len())
+                queries.push(move cmd)
+            },
+        }
+        checks.push(move check)
+    }
+    let outputs = run_queries(queries)
+    for check in checks {
+        let i = check.row
+        result.trees[i].changes = if check.status < outputs.len() { change_count(outputs[check.status]) } else { .None }
+        let failed = result.trees[i].changes.is_none()
+        if check.compare is .Some(j) {
+            result.trees[i].behind = if j < outputs.len() { ancestry_result(outputs[j]) } else { .None }
+            if result.trees[i].behind.is_none() { failed = true }
+        }
+        if failed { result.failures.push(result.trees[i].path.clone()) }
+    }
+}
+
+fn inventory(root: str, fast: bool = false) -> Scan needs { std.sys.Process, std.sys.Fs } {
+    let result = Scan {}
+    let dirs: Vec<str> = []
+    discover(root, 2, mut dirs, mut result.failures)
+    dirs.sort()
+    let queries: Vec<std.sys.Command> = []
+    for dir in dirs { queries.push(registry(dir)) }
+    let outputs = run_queries(queries)
+    let seen: Set<str> = Set.new()
+    for i in 0..dirs.len() {
+        let entries = if i < outputs.len() { registry_entries(dirs[i], outputs[i]) } else { Scan {} }
+        if entries.trees.is_empty() {
+            result.failures.push(dirs[i].clone())
+            continue
+        }
+        if !seen.insert(entries.trees[0].repo.clone()) { continue }
+        for path in move entries.failures { result.failures.push(move path) }
+        for t in move entries.trees { result.trees.push(move t) }
+    }
+    if !fast { check_rows(mut result) }
+    result
+}
+
+// These override the checkout chosen by the child's working directory.
+fn redirected_git() -> bool needs { std.sys.Env } {
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] {
+        if std.sys.Env.var(key).is_some() { return true }
+    }
+    false
+}
+
+@derive(std.Json)
+struct CheckoutInfo {
+    repo: str,
+    path: str,
+    branch: str,
+    head: str,
+    primary: bool,
+    detached: bool,
+    locked: bool,
+    owner: str,
+    reserved: Vec<str>,
+    location: str,
+    missing: bool,
+    changes: Option<u64>,
+    behind: Option<bool>,
+}
+
+fn info(t: Tree) -> CheckoutInfo {
+    let claim = t.claim()
+    CheckoutInfo {
+        repo: t.repo.clone(), path: t.path.clone(), branch: t.branch.clone(), head: t.head.clone(),
+        primary: t.primary(), detached: t.branch.is_empty(), locked: t.locked(), owner: move claim.owner, reserved: move claim.reserved,
+        location: t.location.label(), missing: t.location is .Missing, changes: t.changes, behind: t.behind,
+    }
+}

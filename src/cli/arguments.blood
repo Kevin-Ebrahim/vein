@@ -1,0 +1,77 @@
+namespace vein
+
+@derive(cli.Command)
+@cli.Command(name: "vein", version: "0.1.0")
+struct Options {
+    @cli.Command(short: "C", long: "repo")
+    repo: Option<str>,
+    @cli.Command(long: "from")
+    base: Option<str>,
+    owner: Option<str>,
+    reserve: Vec<str>,
+    confirm: Option<str>,
+    dry_run: bool,
+    fast: bool,
+    all: bool,
+    json: bool,
+    @cli.Command(positional: true)
+    words: Vec<str>,
+}
+
+@derive(std.Json)
+struct Envelope<T> {
+    version: u64 = 1,
+    ok: bool,
+    command: str,
+    data: T,
+    error: Option<Problem> = .None,
+}
+
+fn flag_requested(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == "--" { break }
+        if a == flag { return true }
+    }
+    false
+}
+
+fn Options.directory(o: Options) -> str {
+    o.repo.clone() ?? "."
+}
+
+fn Options.target(o: Options, arg: str) -> str {
+    if arg.starts_with("/") || o.repo.is_none() { return arg.clone() }
+    std.path.join(o.directory(), arg)
+}
+
+fn validate_args(o: Options, op: str, operands: Vec<str>) fails { Problem } {
+    let claim = op == "claim" || op == "release"
+    if claim && o.owner.is_none() { fail usage("Expected --owner ID for vein $op") }
+    if !o.reserve.is_empty() && (o.owner.is_none() || (op != "ensure" && op != "claim")) {
+        fail usage("Use --reserve PATH with --owner ID on ensure or claim")
+    }
+    let invalid = (o.all && op != "overlap") || (o.fast && op != "list") || (o.owner.is_some() && !claim && op != "ensure" && op != "setup") ||
+        (o.dry_run && op != "remove" && op != "ensure") || (o.confirm.is_some() && (op != "remove" || o.dry_run)) ||
+        (o.base.is_some() && op != "ensure")
+    if invalid { fail usage("Check the required and supported options for vein $op") }
+    if op == "list" || op == "review" || op == "browse" || op == "inspect" {
+        if operands.len() > 1 { fail usage("Expected at most one root directory") }
+    } else if op != "overlap" && op != "pick" && operands.len() != 1 { fail usage("Expected one argument for vein $op") }
+    if o.owner == .Some("") || o.base == .Some("") || o.repo == .Some("") || o.confirm == .Some("") || operands.contains("") { fail usage("Empty arguments are not allowed") }
+}
+
+// An explicit search root stays literal. A working directory (-C or .)
+// inside a checkout should find the same peers as inspect and ensure.
+fn Options.root(o: Options, home: str, operands: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    if !operands.is_empty() && operands[0] != "." { return o.target(operands[0]) }
+    if operands.is_empty() && o.repo.is_none() { return std.path.join(home, "Dev") }
+    let dir = o.directory()
+    if std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false { return dir }
+    let t = checkout(dir) catch {
+        err => {
+            if err.code == "not_checkout" { return dir }
+            fail err
+        },
+    }
+    move t.path
+}

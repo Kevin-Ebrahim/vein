@@ -1,0 +1,152 @@
+namespace vein
+
+@derive(std.Json)
+struct Conflict {
+    owner: str,
+    reserved: str = "",
+    requested: str = "",
+}
+
+// Callers branch on code. Messages and recovery advice may change without breaking scripts.
+@derive(std.Json)
+struct Problem {
+    code: str,
+    message: str,
+    hint: str = "",
+    path: str = "",
+    conflict: Option<Conflict> = .None,
+}
+
+// Never treat lossy UTF-8, truncation or a timed out command as a successful read.
+fn probe_text(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let out = read_output(probe(dir, args))?
+    if out.status != .Code(0) || out.truncated || out.timed_out { return .None }
+    let .Ok(text) = try out.stdout.to_str() else { return .None }
+    .Some(move text)
+}
+
+// Git terminates rev-parse output with one LF. Whitespace may belong to the path.
+fn git_path(dir: str, flag: str) -> str needs { std.sys.Process } fails { Problem } {
+    if probe_text(dir, ["rev-parse", "--path-format=absolute", flag.clone()]) is .Some(s) {
+        if s.starts_with("/") && s.ends_with("\n") {
+            return s[..s.len()-1].clone()
+        }
+    }
+    fail Problem { code: "not_checkout", message: "Cannot resolve Git checkout", hint: "Use an accessible, non-bare Git worktree.", path: dir.clone() }
+}
+
+fn checkout_changed(path: str) -> Problem {
+    Problem { code: "changed_checkout", message: "Checkout changed since selection", hint: "Refresh before trying again.", path: path.clone() }
+}
+
+fn revalidate(t: Tree) -> Tree needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    registered_checkout(t, read_trees(t.repo))?
+}
+
+fn registered_checkout(t: Tree, trees: Vec<Tree>) -> Tree fails { Problem } {
+    for row in trees {
+        if row.path == t.path && row.repo == t.repo && row.branch == t.branch && row.head == t.head {
+            row.require_present()?
+            return row.clone()
+        }
+    }
+    fail checkout_changed(t.path)
+}
+
+// Serialize cooperating Vein writers across all linked checkouts. The OS releases the
+// advisory lock on exit, including a crash. The sentinel itself is not a claim.
+fn writer(repo: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let common = git_path(repo, "--git-common-dir")?
+    let result = std.sys.Fs.try_lock_path(std.path.join(common, "vein")) catch {
+        std.sys.IoError { .. } => fail Problem { code: "lock_failed", message: "Cannot lock repository", hint: "Check Git directory permissions.", path: repo.clone() },
+    }
+    let .Some(lock) = move result else {
+        fail Problem { code: "busy", message: "Another Vein operation is running", hint: "Retry after it completes.", path: repo.clone() }
+    }
+    errdefer std.sys.Fs.Lock.release(move lock)
+    // The add child can outlive Vein while a checkout hook is running.
+    let probe_lock = lock_directory(common)?
+    std.sys.Fs.close_quiet(move probe_lock)
+    lock
+}
+
+fn checkout(dir: str, exact: bool = false) -> Tree needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let location = std.sys.Fs.resolve(dir) ?? ""
+    let path = git_path(dir, "--show-toplevel")?
+    if exact && location != path {
+        fail Problem { code: "not_root", message: "Expected an exact checkout root",
+            path: path.clone(), hint: "Review the full checkout path before continuing." }
+    }
+    let trees = read_trees(dir)
+    // Git can walk up into a parent repository after a nested .git is
+    // removed. Treat the most specific registered checkout as authoritative.
+    for t in trees {
+        if t.path.len() > path.len() && (t.path == location || std.path.is_under_in(.Posix, location, t.path)) {
+            t.require_present()?
+            fail checkout_changed(t.path)
+        }
+    }
+    for t in trees {
+        if t.path == path {
+            t.require_present()?
+            if !t.primary() { let _ = linked_metadata(t)? }
+            return t.clone()
+        }
+    }
+    fail Problem { code: "unregistered", message: "Cannot verify Git registration", path: path.clone(),
+        hint: "Check git worktree list --porcelain in the primary checkout." }
+}
+
+// Both the worktree's .git file and its private Git directory must agree on this
+// location. In a repository with relative worktrees, gitdir is relative to admin.
+fn linked_metadata(t: Tree) -> std.sys.Stat needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let marker = std.path.join(t.path, ".git")
+    let .Ok(link) = try std.sys.Fs.lstat(marker) else { fail checkout_changed(t.path) }
+    if !(link.kind is .File) || git_path(t.path, "--show-toplevel")? != t.path ||
+        git_path(t.path, "--git-common-dir")? != git_path(t.repo, "--git-common-dir")? {
+        fail checkout_changed(t.path)
+    }
+    let admin = git_path(t.path, "--absolute-git-dir")?
+    if !points_back(admin, marker) { fail checkout_changed(t.path) }
+    link
+}
+
+// Linux flock on the directory avoids temporary marker files. The destination's
+// parent serializes colliding repo names. The checkout itself protects setup
+// helpers that can outlive an interrupted parent process.
+fn lock_directory(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => fail Problem { code: "unavailable", message: "Cannot open worktree directory", path: path.clone() },
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let .Ok(stat) = try std.sys.Fs.stat_fd(fd) else { fail checkout_changed(path) }
+    if !(stat.kind is .Dir) { fail checkout_changed(path) }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail Problem { code: "busy", message: "Worktree directory is busy",
+            path: path.clone(), hint: "Wait for the current setup or checkout operation and retry." },
+        _ => fail Problem { code: "lock_failed", message: "Cannot lock worktree directory", path: path.clone() },
+    }
+    fd
+}
+
+fn check_populated(t: Tree) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let admin = git_path(t.path, "--absolute-git-dir")?
+    if (std.sys.Fs.exists(std.path.join(admin, "index.lock")) ?? true) ||
+        !(std.sys.Fs.exists(std.path.join(admin, "index")) ?? false) {
+        fail Problem { code: "incomplete_checkout", message: "Checkout index is missing or locked", path: t.path.clone(),
+            hint: "Wait for Git to finish. If interrupted, review git status and the worktree index before resuming." }
+    }
+}
+
+fn registered_branch(trees: Vec<Tree>, branch: str) -> Option<Tree> fails { Problem } {
+    let found: Option<Tree> = .None
+    for row in trees {
+        if row.branch != branch { continue }
+        if found.is_some() {
+            fail Problem { code: "ambiguous", message: "Branch is checked out in multiple locations",
+                hint: "Use vein list --json to inspect each checkout by path." }
+        }
+        found = .Some(row.clone())
+    }
+    found
+}

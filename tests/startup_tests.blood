@@ -1,0 +1,17 @@
+namespace vein
+
+test "initial selection respects the requested checkout and the nearest enclosing worktree" {
+    let b = Browser { root: "/dev", trees: [
+        Tree { repo: "/dev/app", path: "/dev/app", branch: "main" },
+        Tree { repo: "/dev/app", path: "/dev/topic", branch: "feat/topic" },
+        Tree { repo: "/dev/topic/tools", path: "/dev/topic/tools", branch: "main" },
+    ] }
+    focus_startup(mut b, "/dev/topic", "/dev/app")
+    assert b.selected_path() == "/dev/topic"
+    focus_startup(mut b, "/dev", "/dev/topic/tools/src")
+    assert b.selected_path() == "/dev/topic/tools"
+    focus_startup(mut b, "", "/dev/topic/tools-old")
+    assert b.selected_path() == "/dev/topic"
+    focus_startup(mut b, "", "/dev/topic-archive")
+    assert b.selected_path() == "/dev/app"
+}

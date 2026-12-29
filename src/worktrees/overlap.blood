@@ -1,0 +1,332 @@
+namespace vein
+
+// A path can be committed on a branch and then edited again locally.
+@derive(std.Json)
+struct Touch {
+    committed: bool = false,
+    working: bool = false,
+    reserved: bool = false,
+    scope: str = "",
+}
+
+@derive(std.Json)
+struct OverlapHit {
+    kind: str,
+    local_path: str,
+    path: str,
+    local_checkout: str,
+    local_branch: str,
+    peer_path: str,
+    peer_branch: str,
+    local_owner: str,
+    peer_owner: str,
+    ours: Touch,
+    theirs: Touch,
+}
+
+@derive(std.Json)
+struct OverlapIssue {
+    path: str,
+    reason: str,
+    compared_with: str = "",
+}
+
+@derive(std.Json)
+struct OverlapReport {
+    all: bool = false,
+    worktrees: u64 = 0,
+    checked: u64 = 0,
+    hits: Vec<OverlapHit> = [],
+    skipped: Vec<OverlapIssue> = [],
+}
+
+fn valid_overlap_path(path: str) -> bool {
+    !path.is_empty() && !path.starts_with("/") && !path.contains("\0") && !path.split("/").contains("..")
+}
+
+fn path_output(dir: str, move args: Vec<str>, paths: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    args.push("--")
+    for path in paths { args.push(path.clone()) }
+    let data = probe_text(dir, args)?
+    if !data.is_empty() && !data.ends_with("\0") { return .None }
+    .Some(move data)
+}
+
+fn working_paths(t: Tree, paths: Vec<str>) -> Option<Set<str>> needs { std.sys.Process } {
+    let data = path_output(t.path, status_args(t.path, .Overlap), paths)?
+    let files: Set<str> = Set.new()
+    for entry in data.split("\0") {
+        if entry.is_empty() { continue }
+        if entry.len() <= 3 || entry.byte(2) != 32 { return .None }
+        let _ = files.insert(entry[3..].clone())
+    }
+    .Some(move files)
+}
+
+// Only the right side's net changes since this pair's common ancestor count.
+// In particular, a branch behind the primary has no commits of its own.
+fn committed_paths(t: Tree, other: Tree, paths: Vec<str>) -> Option<Set<str>> needs { std.sys.Process } {
+    let files: Set<str> = Set.new()
+    if t.head == other.head { return .Some(move files) }
+    let .Some(data) = path_output(t.repo, ["--literal-pathspecs", "diff", "--name-only", "-z",
+        "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+        "--merge-base", other.head.clone(), t.head.clone()], paths) else { return .None }
+    for path in data.split("\0") {
+        if !path.is_empty() { let _ = files.insert(path.clone()) }
+    }
+    .Some(move files)
+}
+
+fn OverlapReport.skip(mut report: OverlapReport, path: str, reason: str) {
+    report.skipped.push(OverlapIssue { path: path.clone(), reason: reason.clone() })
+}
+
+// A literal pathspec for a/b does not match a file called a. Stop at a
+// blocking entry in this checkout, without expanding a directory scan to a/.
+struct OverlapScope {
+    paths: Vec<str> = [],
+    requested: Set<str> = Set.new(),
+    blocked: Map<str, str> = Map.new(),
+}
+
+fn occupies_path(root: str, path: str) -> Option<bool> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(std.path.join(root, path)) {
+        .Ok(s) => .Some(!(s.kind is .Dir)),
+        .Err(e) => if e.kind is .NotFound || e.kind is .NotDir { .Some(false) } else { .None },
+    }
+}
+
+fn overlap_scope(root: str, paths: Vec<str>) -> Option<OverlapScope> needs { std.sys.Fs } {
+    let scope = OverlapScope {}
+    for path in paths {
+        let name = std.path.normalize(path)
+        let _ = scope.requested.insert(name.clone())
+        if name != "." && (path.ends_with("/") || path.ends_with("/.")) { name.push("/") }
+        let spec = name.clone()
+        for i in 0..name.len() {
+            if name.byte(i) != 47 { continue }
+            let parent = name[..i]
+            if occupies_path(root, parent)? {
+                spec = parent.clone()
+                if !scope.blocked.contains(parent) { scope.blocked.insert(parent.clone(), name.clone()) }
+                break
+            }
+        }
+        scope.paths.push(move spec)
+    }
+    .Some(move scope)
+}
+
+// If the peer replaced a directory with a file, asking Git about the
+// blocker also returns removed siblings. Keep only the intended scope.
+fn OverlapScope.includes(scope: OverlapScope, path: str) -> bool {
+    if scope.blocked.is_empty() || scope.blocked.contains(path) || scope.requested.contains(".") ||
+        scope.requested.contains(path) { return true }
+    for i in 0..path.len() {
+        if path.byte(i) == 47 && scope.requested.contains(path[..i]) { return true }
+    }
+    false
+}
+
+fn touches(scope: OverlapScope, working: Set<str>, commits: Set<str>) -> Map<str, Touch> {
+    let result: Map<str, Touch> = Map.new()
+    for path in working.items_view() {
+        if !scope.includes(path) { continue }
+        result.insert(path.clone(), Touch { working: true, committed: commits.contains(path) })
+    }
+    for path in commits.items_view() {
+        if !working.contains(path) && scope.includes(path) { result.insert(path.clone(), Touch { committed: true }) }
+    }
+    result
+}
+
+// Only probe slash-delimited prefixes that the other side changed. A deleted
+// file still counts for exact overlap but no longer obstructs a directory.
+fn file_collisions(mut pairs: Map<str, Vec<str>>, children: Map<str, Touch>, parents: Map<str, Touch>,
+    child_root: str, parent_root: str, peer_child: bool) -> Option<()> needs { std.sys.Fs } {
+    for child in children.keys_view() {
+        for i in 0..child.len() {
+            if child.byte(i) != 47 { continue }
+            let parent = child[..i]
+            if !parents.contains(parent) { continue }
+            if !occupies_path(parent_root, parent)? || !occupies_path(child_root, child)? { continue }
+            if peer_child { pairs.push_entry(child.clone(), parent.clone()) }
+            else { pairs.push_entry(parent.clone(), child.clone()) }
+            break
+        }
+    }
+    .Some(())
+}
+
+// A working read and its claim are independent of the comparison base.
+// Claims remain useful even when the checkout itself is offline.
+struct OverlapRead {
+    tree: Tree,
+    claim: Claim,
+    scope: OverlapScope = OverlapScope {},
+    working: Set<str> = Set.new(),
+    issue: str = "",
+}
+
+fn read_overlap(t: Tree, paths: Vec<str>) -> OverlapRead needs { std.sys.Process, std.sys.Fs } {
+    let read = OverlapRead { tree: t.clone(), claim: t.claim() }
+    if (try t.require_present()) is .Err(issue) {
+        read.issue = issue.code.clone()
+    } else if overlap_scope(t.path, paths) is .Some(scope) {
+        read.scope = move scope
+        if working_paths(t, read.scope.paths) is .Some(work) {
+            read.working = move work
+        } else { read.issue = "status_unavailable" }
+    } else { read.issue = "path_unavailable" }
+
+    // Offline and replaced checkouts can supply only registry data. Keep the
+    // literal Git filters without inspecting anything at the untrusted path.
+    if read.scope.paths.is_empty() && !paths.is_empty() {
+        read.scope.paths = paths.clone()
+        for path in paths { let _ = read.scope.requested.insert(std.path.normalize(path)) }
+    }
+    // A blocking file can widen Git's pathspec. Only the original requests
+    // determine which declared scopes are relevant to this comparison.
+    if !read.scope.requested.is_empty() {
+        read.claim.reserved.retain { name =>
+            read.scope.requested.items_view().any({ path => scopes_intersect(name, path) })
+        }
+    }
+    read
+}
+
+fn Touch.with_claim(t: Touch, claim: Claim, path: str) -> Touch {
+    let scope = claim.scope_for(path)
+    Touch { committed: t.committed, working: t.working, reserved: !scope.is_empty(), scope: move scope }
+}
+
+fn OverlapReport.record(mut report: OverlapReport, here: OverlapRead, peer: OverlapRead, kind: str,
+    local: str, path: str, ours: Touch, theirs: Touch) {
+    report.hits.push(OverlapHit {
+        kind: kind.clone(), local_path: local.clone(), path: path.clone(),
+        local_checkout: here.tree.path.clone(), local_branch: here.tree.branch.clone(),
+        peer_path: peer.tree.path.clone(), peer_branch: peer.tree.branch.clone(),
+        local_owner: here.claim.owner.clone(), peer_owner: peer.claim.owner.clone(),
+        ours: ours.with_claim(here.claim, local), theirs: theirs.with_claim(peer.claim, path),
+    })
+}
+
+// One fallback per requested reservation, including when the peer is missing.
+// A concrete edit under a directory covers that edit, not every other query.
+fn planned_paths(mut report: OverlapReport, here: OverlapRead, peer: OverlapRead, paths: Vec<str>, first: u64) {
+    for scope in peer.claim.reserved {
+        for path in paths {
+            let request = std.path.normalize(path)
+            if !scopes_intersect(scope, request) { continue }
+            let covered = for i in first..report.hits.len() {
+                let hit = report.hits[i]
+                if hit.theirs.scope != scope { continue }
+                let edited = if hit.kind == "reservation" { hit.local_path } else { hit.path }
+                if scopes_intersect(edited, request) { break true }
+            } else { false }
+            if !covered {
+                report.record(here, peer, "reservation", request, scope,
+                    Touch { working: here.working.contains(request) }, Touch {})
+                break
+            }
+        }
+    }
+}
+
+// Keep scopes that intersect an edit but did not already contribute to an
+// observed same-path or file/directory match for that edit.
+fn reserved_edits(mut report: OverlapReport, here: OverlapRead, peer: OverlapRead,
+    edits: Map<str, Touch>, local_claim: bool, first: u64) {
+    let claim = if local_claim { here.claim } else { peer.claim }
+    if claim.reserved.is_empty() { return }
+    let seen: Set<(str, str)> = Set.new()
+    for i in first..report.hits.len() {
+        let hit = report.hits[i]
+        let scope = if local_claim { hit.ours.scope } else { hit.theirs.scope }
+        if scope.is_empty() { continue }
+        let path = if local_claim { hit.path } else { hit.local_path }
+        let _ = seen.insert((path.clone(), scope.clone()))
+    }
+    let paths = edits.keys()
+    paths.sort()
+    for path in paths {
+        let .Some(touch) = edits.lookup(path) else { continue }
+        for scope in claim.reserved {
+            if !scopes_intersect(scope, path) || seen.contains((path.clone(), scope.clone())) { continue }
+            if local_claim { report.record(here, peer, "reservation", scope, path, Touch {}, touch) }
+            else { report.record(here, peer, "reservation", path, scope, touch, Touch {}) }
+        }
+    }
+}
+
+fn compare_peer(mut report: OverlapReport, here: OverlapRead, peer: OverlapRead) needs { std.sys.Process, std.sys.Fs } {
+    let live = here.issue.is_empty() && peer.issue.is_empty()
+    // Both diffs run in the verified primary checkout using the registered
+    // commit IDs. A failed history read does not invalidate live path evidence.
+    let other_commits = committed_paths(peer.tree, here.tree, peer.scope.paths)
+    let other_known = other_commits.is_some()
+    let theirs = touches(peer.scope, peer.working, other_commits ?? Set.new())
+    if theirs.is_empty() && peer.claim.reserved.is_empty() {
+        if live {
+            if other_known { report.checked += 1 }
+            else { report.skip(peer.tree.path, "history_unavailable") }
+        }
+        return
+    }
+    let touched = theirs.keys()
+    touched.sort()
+    let filtered = !here.scope.paths.is_empty()
+    // Never resolve filesystem prefixes or file/directory conflicts against
+    // a path that has gone missing or now belongs to another repository.
+    let focused = live && !filtered && here.tree.head != peer.tree.head && touched.len() <= 64 && peer.claim.reserved.is_empty()
+    let focus: Option<OverlapScope> = if focused { overlap_scope(here.tree.path, touched) } else { .None }
+    let commits = if focus is .Some(scope) { committed_paths(here.tree, peer.tree, scope.paths) }
+        else { committed_paths(here.tree, peer.tree, here.scope.paths) }
+    let history_known = other_known && commits.is_some()
+    let ours = touches(here.scope, here.working, commits ?? Set.new())
+    let pairs: Map<str, Vec<str>> = Map.new()
+    if live {
+        if (focused && focus.is_none()) ||
+           file_collisions(mut pairs, ours, theirs, here.tree.path, peer.tree.path, false).is_none() ||
+           file_collisions(mut pairs, theirs, ours, peer.tree.path, here.tree.path, true).is_none() {
+            report.skip(peer.tree.path, "path_unavailable")
+        } else if !history_known { report.skip(peer.tree.path, "history_unavailable") }
+        else { report.checked += 1 }
+    }
+    let first = report.hits.len()
+    for path in touched {
+        let .Some(their_touch) = theirs.lookup(path) else { continue }
+        let matches = pairs.take_or_default(path)
+        if matches.is_empty() {
+            if (!filtered || report.all) && !ours.contains(path) { continue }
+            matches.push(peer.scope.blocked.lookup(path) ?? path.clone())
+        }
+        matches.sort()
+        for name in matches {
+            let kind = if name == path { "same_path" } else { "file_directory" }
+            report.record(here, peer, kind, name, path, ours.lookup(name) ?? Touch {}, their_touch)
+        }
+    }
+    reserved_edits(mut report, here, peer, theirs, true, first)
+    reserved_edits(mut report, here, peer, ours, false, first)
+}
+
+fn OverlapHit.label(hit: OverlapHit) -> str {
+    if hit.kind == "reservation" && hit.theirs.reserved && (hit.ours.working || hit.ours.committed) { return hit.local_path.clone() }
+    if hit.kind == "file_directory" { return "${hit.local_path} ↔ ${hit.path}" }
+    hit.path.clone()
+}
+
+fn OverlapHit.context(hit: OverlapHit) -> str {
+    if hit.kind == "file_directory" { return "File/directory · ${hit.label()}" }
+    if hit.ours.reserved { return "@${hit.local_owner} reserved ${hit.ours.scope} here" }
+    if hit.theirs.reserved { return "@${hit.peer_owner} reserved ${hit.theirs.scope}" }
+    ""
+}
+
+fn touch_label(t: Touch) -> str {
+    if t.working && t.committed { return "both" }
+    if t.working { return "local" }
+    if t.committed { return "committed" }
+    if t.reserved { "reserved" } else { "planned" }
+}

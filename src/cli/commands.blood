@@ -1,0 +1,141 @@
+namespace vein
+
+@derive(std.Json)
+struct Listing {
+    worktrees: Vec<CheckoutInfo> = [],
+    failures: Vec<str> = [],
+    fast: bool,
+}
+
+fn list_command(o: Options, root: str) -> Reply needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    if !(std.sys.Fs.exists(root) ?? false) { fail Problem { code: "not_found", message: "No such directory", path: root.clone() } }
+    let scan_result = inventory(root, o.fast)
+    let data = Listing { fast: o.fast, failures: move scan_result.failures }
+    let text = ""
+    for t in scan_result.trees {
+        if o.json {
+            data.worktrees.push(info(t))
+        } else {
+            text.push(display("${t.name()}  ${t.label()}  ${t.summary()}  ${t.path}"))
+            text.push("\n")
+        }
+    }
+    let error: Option<Problem> = .None
+    if !data.failures.is_empty() {
+        error = .Some(Problem { code: "partial", message: "Scan incomplete for ${data.failures.len()} path(s)",
+            hint: "Check repository permissions and Git status.", path: data.failures[0].clone() })
+    }
+    response("list", o.json, move data, text, error)
+}
+
+fn path_command(o: Options, branch: str) -> Reply needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let from = checkout(o.directory())?
+    if registered_branch(read_trees(from.repo), branch)? is .Some(t) {
+        t.require_present()?
+        if !t.primary() { let _ = linked_metadata(t)? }
+        return path_reply("path", t, o.json)?
+    }
+    fail Problem { code: "not_found", message: "Branch has no registered checkout", hint: "Check vein list . for local checkouts." }
+}
+
+fn overlap_command(o: Options, paths: Vec<str>) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } fails { Problem } {
+    for path in paths {
+        if !valid_overlap_path(path) { fail usage("Use literal repository-relative paths without ..") }
+    }
+    let row = checkout(o.directory())?
+    let report = if o.all { overlap_all(row, paths) } else { overlap(row, paths) }
+    let unit = if o.all { "pairs checked" } else { "checked" }
+    let text = "${report.hits.len()} matches · ${report.checked} $unit · ${report.skipped.len()} skipped\n"
+    if !o.json {
+        for hit in report.hits {
+            let peer = hit.side(false)
+            let local = if o.all { "${display(hit.side(true))} ↔ " } else { "" }
+            let kind = if hit.kind == "file_directory" { "  file/directory" } else { "" }
+            text.push("  ${display(hit.label())}  $local${display(peer)}  ${touch_label(hit.ours)} / ${touch_label(hit.theirs)}$kind\n")
+            if hit.ours.reserved || hit.theirs.reserved { text.push("    ${display(hit.context())}\n") }
+        }
+        for skip in report.skipped {
+            let pair = if skip.compared_with.is_empty() { "" } else { " ↔ ${display(skip.compared_with)}" }
+            text.push("  skipped  ${display(skip.path)}$pair  ${skip.reason}\n")
+        }
+    }
+    let error: Option<Problem> = .None
+    if !report.skipped.is_empty() {
+        error = .Some(Problem { code: "partial", message: "Overlap scan is incomplete", hint: "Check skipped paths before editing." })
+    }
+    response("overlap", o.json, move report, text, error)
+}
+
+@derive(std.Json)
+struct Mutation {
+    action: str,
+    changed: bool,
+    path: str,
+    branch: str,
+    head: str,
+    owner: str = "",
+    reserved: Vec<str> = [],
+    confirm: str = "",
+}
+
+fn mutate(o: Options, op: str, path: str) -> Reply needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let t = checkout(path, true)?
+    let data = Mutation { action: op.clone(), changed: false, path: t.path.clone(), branch: t.branch.clone(), head: t.head.clone() }
+    let text = ""
+    if op == "remove" {
+        if o.confirm is .Some(receipt) {
+            remove_checked(t, receipt)?
+            data.changed = true
+            text = "Removed ${display(t.path)} · kept ${display(t.branch)}\n"
+        } else {
+            data.action = "preview"
+            data.confirm = plan_removal(t)?
+            text = "Would remove ${display(t.path)} · keep ${display(t.branch)}\nRepeat with --confirm ${data.confirm}\n"
+        }
+    } else {
+        let .Some(owner) = o.owner else { fail usage("Expected --owner ID") }
+        let update = set_claim(t, owner, if op == "claim" { .Claim } else { .Release }, o.reserve)?
+        data.changed = update.changed
+        data.owner = move update.claim.owner
+        data.reserved = move update.claim.reserved
+        let state = if op == "claim" { "Claimed by @$owner" } else { "Released" }
+        text = "$state · ${display(t.path)}\n"
+        for p in data.reserved { text.push("  Reserved ${display(p)}\n") }
+    }
+    response(op, o.json, move data, text)
+}
+
+fn command(o: Options, op: str, operands: Vec<str>, home: str) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process } fails { Problem } {
+    validate_args(o, op, operands)?
+    match op {
+        "list" => list_command(o, o.root(home, operands)?)?,
+        "review" => review_command(o, o.root(home, operands)?)?,
+        "inspect" => inspect_command(o, o.target(operands.get_cloned(0) ?? "."))?,
+        "ensure" => ensure_command(o, operands[0], home)?,
+        "setup" => setup_command(o, o.target(operands[0]))?,
+        "path" => path_command(o, operands[0])?,
+        "claim" | "release" | "remove" => mutate(o, op, o.target(operands[0]))?,
+        "overlap" => overlap_command(o, operands)?,
+        _ => fail usage("Unknown command"),
+    }
+}
+
+fn inspect_command(o: Options, path: str) -> Reply needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let t = checkout(path)?
+    let data = inspect_checkout(mut t)?
+    let text = ""
+    if !o.json {
+        text.push("${display(t.label())}  ${display(t.path)}\n")
+        for line in detail_lines(t, data).lines {
+            let label = line.label.clone()
+            while label.len() < 11 { label.push(" ") }
+            text.push("  $label${display(line.value)}\n")
+        }
+    }
+    let error: Option<Problem> = .None
+    if !data.unavailable.is_empty() {
+        error = .Some(Problem { code: "partial", message: "Some worktree details are unavailable",
+            hint: "Check Git state and directory access.", path: t.path.clone() })
+    }
+    response("inspect", o.json, move data, text, error)
+}

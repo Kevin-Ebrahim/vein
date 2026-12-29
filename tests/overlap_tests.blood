@@ -1,0 +1,174 @@
+namespace vein
+
+test "overlap checks planned literal paths, shared edits and provenance" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("overlap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("my repo")?
+        let peer = temp.join("peer �")?
+        init_repo(repo)?
+        assert ok(git(repo, ["worktree", "add", "-b", "topic", peer.clone()])?)
+        let selected = read_trees(repo)[0].clone()
+        std.sys.Fs.create_dir(std.path.join(peer, "src"))?
+        std.sys.write_text(std.path.join(peer, "src/new"), "local-only value")?
+        std.sys.write_text(std.path.join(peer, ":(glob)*"), "literal")?
+        assert ok(git(peer, ["--literal-pathspecs", "add", "--", "src/new", ":(glob)*"])?)
+        advance(peer)?
+        std.sys.write_text(std.path.join(peer, "src/new"), "changed")?
+        std.sys.write_text(std.path.join(peer, "src/space �\nname"), "untracked")?
+        std.sys.write_text(std.path.join(peer, ".env"), "ignored")?
+        std.sys.write_text(std.path.join(repo, ".env"), "ignored")?
+        assert overlap(selected, []).hits.is_empty()
+        assert set_claim(checkout(peer)?, "worker-2", .Claim)?.changed
+        let plan = overlap(selected, ["./src/"])
+        assert plan.skipped.is_empty() && plan.checked == 1 && plan.hits.len() == 2
+        assert plan.hits[0].peer_owner == "worker-2"
+        assert plan.hits[0].path == "src/new" && plan.hits[0].peer_branch == "topic"
+        assert plan.hits[0].theirs.working && plan.hits[0].theirs.committed
+        assert !plan.hits[0].ours.working && !plan.hits[0].ours.committed
+        assert plan.hits[1].path == "src/space �\nname" && plan.hits[1].theirs.working && !plan.hits[1].theirs.committed
+        assert !std.json.encode(plan).contains("local-only value")
+        let literal = overlap(selected, [":(glob)*"])
+        assert literal.hits.len() == 1 && literal.hits[0].path == ":(glob)*" && literal.hits[0].peer_path == peer
+        assert literal.hits[0].theirs.committed && !literal.hits[0].theirs.working
+        assert overlap(selected, ["src/*"]).hits.is_empty()
+        let blocked = overlap(selected, ["src/new/"])
+        assert blocked.hits.len() == 1 && blocked.hits[0].kind == "file_directory"
+        assert blocked.hits[0].local_path == "src/new/" && blocked.hits[0].path == "src/new"
+        assert !blocked.hits[0].ours.committed && !blocked.hits[0].ours.working
+        assert overlap(selected, [".env"]).hits.is_empty()
+
+        std.sys.Fs.create_dir(std.path.join(repo, "src"))?
+        std.sys.write_text(std.path.join(repo, "src/new"), "staged")?
+        assert ok(git(repo, ["add", "src/new"])?)
+        let shared = overlap(selected, [])
+        assert shared.hits.len() == 1 && shared.hits[0].ours.working && !shared.hits[0].ours.committed
+        assert shared.hits[0].kind == "same_path" && shared.hits[0].local_path == shared.hits[0].path
+        advance(repo)?
+        assert overlap(selected, []).skipped[0].reason == "checkout_changed"
+        let diverged = overlap(read_trees(repo)[0], [])
+        assert diverged.hits.len() == 1 && diverged.hits[0].ours.committed && !diverged.hits[0].ours.working
+    }
+}
+
+test "overlap excludes merely behind branches and reports missing siblings" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("overlap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("main")?
+        init_repo(repo)?
+        assert ok(git(repo, ["worktree", "add", "-b", "old", temp.join("old")?])?)
+        std.sys.write_text(std.path.join(repo, "only-main"), "value")?
+        assert ok(git(repo, ["add", "only-main"])?)
+        advance(repo)?
+        let selected = read_trees(repo)[0].clone()
+        let plan = overlap(selected, ["only-main"])
+        assert plan.checked == 1 && plan.hits.is_empty() && plan.skipped.is_empty()
+        assert ok(git(repo, ["worktree", "add", "-b", "gone", temp.join("missing")?])?)
+        std.sys.Fs.remove_tree(temp.join("missing")?)?
+        let partial = overlap(selected, [])
+        assert partial.checked == 1 && partial.skipped.len() == 1 && partial.skipped[0].reason == "missing"
+        assert overlap(selected, ["../other"]).skipped[0].reason == "invalid_path"
+        assert !valid_overlap_path("/absolute") && !valid_overlap_path("") && valid_overlap_path("nested/..keep")
+    }
+}
+
+test "overlap reports unrelated history without hiding known hits in other checkouts" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("overlap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("main")?
+        let peer = temp.join("peer")?
+        let other = temp.join("unrelated")?
+        init_repo(repo)?
+        assert ok(git(repo, ["worktree", "add", "-b", "peer", peer.clone()])?)
+        assert ok(git(repo, ["worktree", "add", "--detach", other.clone()])?)
+        assert ok(git(other, ["switch", "--orphan", "separate"])?)
+        advance(other)?
+        std.sys.write_text(std.path.join(repo, ".gitignore"), "one")?
+        std.sys.write_text(std.path.join(peer, ".gitignore"), "two")?
+        let report = overlap(read_trees(repo)[0], [])
+        assert report.checked == 1 && report.hits.len() == 1 && report.hits[0].path == ".gitignore"
+        assert report.skipped.len() == 1 && report.skipped[0].path == other
+        assert report.skipped[0].reason == "history_unavailable"
+    }
+}
+
+test "overlap catches file and directory collisions in either direction" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("overlap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("main")?
+        let topic = temp.join("topic")?
+        init_repo(repo)?
+        assert ok(git(repo, ["worktree", "add", "-b", "topic", topic.clone()])?)
+        assert set_claim(checkout(topic)?, "agent", .Claim, ["fixture"])?.changed
+        std.sys.write_text(std.path.join(topic, "fixture"), "blocked")?
+        let planned = overlap(checkout(repo)?, ["./fixture/vendor", "fixture/"])
+        assert planned.checked == 1 && planned.hits.len() == 1
+        assert planned.hits[0].kind == "file_directory" && planned.hits[0].local_path == "fixture/vendor"
+        assert !planned.hits[0].ours.working && planned.hits[0].theirs.working
+        assert overlap(checkout(repo)?, ["fixtures/vendor"]).hits.is_empty()
+        std.sys.Fs.create_dir(std.path.join(repo, "fixture"))?
+        std.sys.write_text(std.path.join(repo, "fixture/vendor"), "child")?
+        let untracked = overlap(checkout(topic)?, [])
+        assert untracked.hits.len() == 1 && untracked.hits[0].ours.working && untracked.hits[0].theirs.working
+        assert ok(git(repo, ["add", "fixture"])?)
+        assert ok(git(topic, ["add", "fixture"])?)
+        advance(repo)?
+        let staged = overlap(checkout(repo)?, [])
+        assert staged.hits.len() == 1 && staged.hits[0].ours.committed && staged.hits[0].theirs.working
+        advance(topic)?
+        let ours = checkout(repo)?
+        let theirs = checkout(topic)?
+        let blocked = overlap(ours, [])
+        assert blocked.hits.len() == 1 && blocked.hits[0].path == "fixture"
+        assert blocked.hits[0].kind == "file_directory" && blocked.hits[0].local_path == "fixture/vendor"
+        assert blocked.hits[0].ours.committed && blocked.hits[0].theirs.committed
+        assert blocked.hits[0].theirs.reserved && blocked.hits[0].theirs.scope == "fixture"
+        let reverse = overlap(theirs, [])
+        assert reverse.hits.len() == 1 && reverse.hits[0].path == "fixture/vendor"
+        assert reverse.hits[0].kind == "file_directory" && reverse.hits[0].local_path == "fixture"
+        assert overlap(ours, ["fixture/vendor"]).hits.len() == 1
+        assert overlap(ours, ["fixture/"]).hits.len() == 1
+        assert overlap(theirs, ["fixture/vendor"]).hits.len() == 1
+        assert overlap(theirs, ["fixture/"]).hits.len() == 1
+        assert overlap(ours, ["."]).hits.len() == 1
+        assert overlap(ours, ["./"]).hits.len() == 1
+        assert reverse.hits[0].ours.reserved && reverse.hits[0].ours.scope == "fixture"
+        assert set_claim(theirs, "agent", .Release)?.changed
+        std.sys.Fs.remove(std.path.join(topic, "fixture"))?
+        assert overlap(ours, []).hits.is_empty()
+    }
+}
+
+test "a planned overlap only returns blockers for the requested subtree" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("overlap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("main")?
+        let peer = temp.join("peer")?
+        init_repo(repo)?
+        std.sys.Fs.create_dir(std.path.join(repo, "lib"))?
+        std.sys.write_text(std.path.join(repo, "lib/old"), "old")?
+        assert ok(git(repo, ["add", "lib"])?)
+        advance(repo)?
+        assert ok(git(repo, ["worktree", "add", "-b", "topic", peer.clone()])?)
+        std.sys.write_text(std.path.join(peer, "lib/old"), "modified")?
+        std.sys.write_text(std.path.join(repo, "lib/new"), "new")?
+        let selected = checkout(repo)?
+        assert overlap(selected, []).hits.is_empty()
+        assert overlap(selected, ["lib/new"]).hits.is_empty()
+        std.sys.Fs.remove_tree(std.path.join(peer, "lib"))?
+        std.sys.write_text(std.path.join(peer, "lib"), "file")?
+        assert ok(git(peer, ["add", "-A"])?)
+        advance(peer)?
+        let report = overlap(selected, ["lib/new"])
+        assert report.hits.len() == 1 && report.hits[0].path == "lib" && report.hits[0].local_path == "lib/new"
+    }
+}

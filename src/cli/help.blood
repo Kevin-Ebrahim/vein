@@ -1,0 +1,120 @@
+namespace vein
+
+@derive(std.Json)
+struct Guide {
+    name: str,
+    usage: str,
+    summary: str,
+    example: str,
+    writes: bool = false,
+    notes: Vec<str> = [],
+}
+
+fn command_guide() -> Vec<Guide> {
+    [
+        Guide { name: "list", usage: "list [ROOT] [--fast]", summary: "List checkouts under ROOT or ~/Dev. --fast skips status and ancestry.", example: "vein list . --json" },
+        Guide { name: "review", usage: "review [ROOT]",
+            summary: "Review linked checkouts for cleanup. Show removal blockers and commits ahead of each primary.",
+            example: "vein review . --json",
+            notes: ["Read-only. Check external workspaces before using remove on an individual checkout."] },
+        Guide { name: "inspect", usage: "inspect [PATH]",
+            summary: "Inspect a checkout, its changes, ignored paths, upstream and removal blocker. Defaults to the current checkout.",
+            example: "vein inspect ../work --json" },
+        Guide { name: "ensure", usage: "ensure BRANCH [--from REV] [--owner ID [--reserve PATH]...] [--dry-run]",
+            summary: "Create, attach or reuse a checkout. --owner takes a cooperative Git lock for a new checkout.",
+            example: "vein ensure feat/search --from main --owner job-7 --reserve src/search --json", writes: true,
+            notes: ["Defaults to the selected commit. An existing branch must contain --from and is never reset.",
+                    "Retry with the same task ID. To adopt an unclaimed checkout, inspect it and explicitly claim it first.",
+                    "Run vein overlap PATH --json first. Only competing reservations block a claim. Inspect a reused checkout before editing.",
+                    "Repeat --reserve for literal paths under the repository root. Reservations are advisory and stored in the Git lock.",
+                    "Read data.path. Setup is not_configured without .worktreeinclude, ready after success or not_run in previews.",
+                    "For pending or failed setup, run vein setup PATH. For checkout_failed, inspect Git and its hooks first."] },
+        Guide { name: "setup", usage: "setup PATH [--owner ID]",
+            summary: "Retry local file setup without overwriting existing values.", example: "vein setup ../work --owner job-7 --json", writes: true,
+            notes: ["Uses t3-worktree-include with the primary checkout’s .worktreeinclude. Review ignored files after interrupted setup."] },
+        Guide { name: "pick", usage: "pick [QUERY...]",
+            summary: "Choose a checkout and print its absolute path. Search by project, branch, path or @owner.",
+            example: "vein pick @job-7",
+            notes: ["Search ~/Dev by default. Use -C . to search the current repository and its linked checkouts.",
+                    "Enter chooses a path. Esc cancels with no output. This never launches or changes a checkout.",
+                    "With --json or without a terminal, require one match. @owner tokens match the exact, case-sensitive task ID."] },
+        Guide { name: "path", usage: "path BRANCH", summary: "Print the registered path of a local branch.", example: "vein path feat/search" },
+        Guide { name: "overlap", usage: "overlap [--all] [PATH...]", summary: "Compare edits, commits and reservations across worktrees.",
+            example: "vein overlap src/ tests/ --json",
+            notes: ["By default, compare this checkout with its peers. Supply literal repository-relative paths to check before editing.",
+                    "Use --all for every pair in this repository. Optional paths restrict the comparison to shared work under those paths.",
+                    "Run vein overlap . to see everything other checkouts touch. Use --all to find conflicts between other workers.",
+                    "Exit 0 can include matches. Read data.hits and check data.skipped for gaps before editing."] },
+        Guide { name: "claim", usage: "claim PATH --owner ID [--reserve PATH]...",
+            summary: "Mark a linked checkout with a cooperative Git lock. Use a public task label.",
+            example: "vein claim ../work --owner job-7 --reserve src/ui --reserve tests/ui --json", writes: true,
+            notes: ["Reservations cover a literal file or directory. A competing reservation returns error.conflict.",
+                    "Retry with the same paths or omit --reserve to keep them. Release the claim to free its paths."] },
+        Guide { name: "release", usage: "release PATH --owner ID", summary: "Release only the matching Vein claim. Keep the checkout.", example: "vein release ../work --owner job-7 --json", writes: true },
+        Guide { name: "remove", usage: "remove PATH [--confirm ID]", summary: "Release claims first. Preview, then repeat with --confirm ID to remove only the checkout.", example: "vein remove ../work --json", writes: true,
+            notes: ["Use vein inspect PATH to review blockers and vein release PATH --owner ID for your own claim.",
+                    "Run from outside the checkout. Pass the preview’s data.confirm value as --confirm ID. The branch stays in Git."] },
+    ]
+}
+
+@derive(std.Json)
+struct Manual {
+    commands: Vec<Guide>,
+    options: Vec<str>,
+    exits: Vec<str>,
+}
+
+fn usage(message: str) -> Problem {
+    Problem { code: "usage", message: message.clone(), hint: "Run vein --help or vein help --json." }
+}
+
+fn manual(json: bool, topic: str = "") -> Reply {
+    let guides = command_guide()
+    let help = Manual {
+        commands: [],
+        options: ["-C, --repo DIR   Work from this checkout instead of the current directory.",
+                  "--json           Return one versioned JSON object on stdout, including errors."],
+        exits: ["0 success", "1 refused or failed", "2 usage", "3 partial result", "4 busy, retry"],
+    }
+    let text = "vein  ·  Git worktrees\n\n  vein [ROOT]              Browse ~/Dev or ROOT. Press ? for actions.\n\n"
+    for item in move guides {
+        if !topic.is_empty() && topic != item.name { continue }
+        if topic.is_empty() {
+            let label = item.name.clone()
+            while label.len() < 11 { label.push(" ") }
+            let summary = match item.name {
+                "list" => "List worktrees. Use -C . for the current repository.",
+                "review" => "Check linked worktrees for cleanup blockers.",
+                "inspect" => "Show commits, changes, ignored paths and disk use.",
+                "pick" => "Choose a checkout and print its path.",
+                "path" => "Locate a checked-out branch.",
+                "ensure" => "Create, attach or resume a checkout for a task.",
+                "setup" => "Retry local environment setup.",
+                "overlap" => "Compare paths and reservations. --all checks every pair.",
+                "claim" => "Claim a checkout and optionally reserve paths.",
+                "release" => "Release a matching task claim.",
+                _ => "Preview removal and keep the local branch.",
+            }
+            text.push("  $label$summary\n")
+        } else {
+            text.push("\n  vein ${item.usage}\n      ${item.summary}\n")
+            for note in item.notes { text.push("      $note\n") }
+            text.push("      ${item.example}\n")
+        }
+        help.commands.push(move item)
+    }
+    if help.commands.is_empty() { return rejected("help", json, usage("Unknown help topic")) }
+    text.push("\n")
+    for opt in help.options { text.push("  $opt\n") }
+    text.push("\n  vein help COMMAND for usage and examples.\n  ${std.text.join(help.exits, " · ")}\n")
+    response("help", json, move help, text)
+}
+
+fn help_topic(args: Vec<str>) -> str {
+    for a in args {
+        for item in command_guide() {
+            if a == item.name { return a.clone() }
+        }
+    }
+    ""
+}

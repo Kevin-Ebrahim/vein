@@ -1,0 +1,122 @@
+namespace vein
+
+// Keep the report intact so navigation uses the exact peer path, even when its
+// branch label is truncated, detached or hidden by the current search.
+struct OverlapView {
+    report: OverlapReport = OverlapReport {},
+    cursor: u64 = 0,
+}
+
+fn OverlapView.len(view: OverlapView) -> u64 {
+    view.report.hits.len() + view.report.skipped.len()
+}
+
+fn jump_to_peer(mut b: Browser, left: bool) {
+    if b.shared.cursor >= b.shared.report.hits.len() { return }
+    let hit = b.shared.report.hits[b.shared.cursor]
+    let repo = b.trees[b.visible[b.cursor]].repo
+    let target = if left { hit.local_checkout } else { hit.peer_path }
+    let branch = if left { hit.local_branch } else { hit.peer_branch }
+    b.mode = .Browse
+    for i in 0..b.trees.len() {
+        let t = b.trees[i]
+        if t.path == target && t.branch == branch && t.repo == repo && t.location is .Present {
+            let path = target.clone()
+            if b.review.active { b.review = ReviewView {}; b.generation += 1 }
+            if !b.visible.contains(i) { b.query = "" }
+            filter(mut b, path)
+            return
+        }
+    }
+    b.note = "Peer changed · press r to refresh the list"
+}
+
+fn draw_shared(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
+    let t = b.trees[b.visible[b.cursor]]
+    let report = b.shared.report
+    let cursor = b.shared.cursor
+    let count = b.shared.len()
+    let width = v.width()
+    let show_sources = !report.all && width >= 76
+    let branch_width = if report.all { std.num.min(140u16, width) * 3 / 10 }
+        else { std.num.min(46u16, width / 2 - if show_sources { 9 } else { 0 }) }
+    let room = room_for(v.height().to_u64(), if compact { 4 } else { 9 })
+    let start = window_start(cursor, count, room)
+    let end = std.num.min(count, start + room)
+    let skipped = report.skipped.len()
+    v.col(page_box(compact)) { mut v =>
+        let title = if report.all { "All pairs · ${t.name()}" } else { "Overlap · ${t.label()}" }
+        heading(mut v, p, title, count, cursor)
+        let matches = if report.hits.len() == 1 { "1 match" } else { "${report.hits.len()} matches" }
+        let unit = if report.all { "pairs" } else { "checked" }
+        v.text(" $matches · ${report.checked} $unit · $skipped skipped",
+            .{ foreground: if skipped > 0 { p.warning } else { p.muted } })
+        if !compact {
+            v.spacer(.Fill, .Fixed(1))
+            v.row(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
+                v.text("   PATH", .{ width: .Fill, foreground: p.muted })
+                if report.all { v.text(" ← FIRST", .{ width: .Fixed(branch_width), foreground: p.muted }) }
+                v.text(if report.all { " → SECOND" } else { " ALSO IN" }, .{ width: .Fixed(branch_width), foreground: p.muted })
+                if show_sources {
+                    v.text(" HERE       THERE     ", .{ foreground: p.muted })
+                }
+            }
+        }
+        v.col(.{ width: .Fill, height: .Fill, clip: true }) { mut v =>
+            if count == 0 {
+                v.text(if report.checked == 0 { " No other worktrees" } else { " No shared paths" })
+            }
+            for i in start..end {
+                let selected = cursor == i
+                let bg = if selected { p.focus } else { ui.tokens.PackedColor.default() }
+                v.row(.{ width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
+                    cursor_mark(mut v, p, selected)
+                    if i < report.hits.len() {
+                        let hit = report.hits[i]
+                        v.text_untrusted(hit.label(), .{ width: .Fill, cut: .Middle, bold: selected })
+                        if report.all {
+                            let left = if width < 65 && !hit.local_owner.is_empty() { "@${hit.local_owner}" } else { hit.side(true) }
+                            v.text_untrusted(" $left", .{ width: .Fixed(branch_width), foreground: p.owner, cut: .Middle })
+                        }
+                        let right = if report.all && width < 65 && !hit.peer_owner.is_empty() { "@${hit.peer_owner}" } else { hit.side(false) }
+                        v.text_untrusted(" $right", .{ width: .Fixed(branch_width), foreground: p.owner, cut: .Middle })
+                        if show_sources {
+                            v.text(" ${touch_label(hit.ours)}", .{ width: .Fixed(11) })
+                            v.text(" ${touch_label(hit.theirs)}", .{ width: .Fixed(11) })
+                        }
+                    } else {
+                        let issue = report.skipped[i-report.hits.len()]
+                        v.text_untrusted("Skipped · ${issue.reason.replace("_", " ")}", .{ foreground: p.warning, width: .Fill })
+                    }
+                }
+            }
+        }
+        if !compact { v.divider(.{ foreground: p.rule }) }
+        let context = "Checked edits, commits and reservations"
+        if cursor < report.hits.len() {
+            let hit = report.hits[cursor]
+            let description = hit.context()
+            context = if !description.is_empty() { description }
+                else if report.all { "← ${touch_label(hit.ours)} · → ${touch_label(hit.theirs)}" }
+                else if show_sources { short_path(b.home, hit.peer_path) } else {
+                "Here ${touch_label(hit.ours)} · there ${touch_label(hit.theirs)}"
+            }
+        } else if count > 0 {
+            context = short_path(b.home, report.skipped[cursor-report.hits.len()].path)
+        }
+        v.text_untrusted(" $context", .{ foreground: p.muted, width: .Fill, cut: .Middle })
+        v.row(.{ width: .Fill, height: .Fixed(1), clip: true }) { mut v =>
+            hint(mut v, p, "Esc", "back")
+            if cursor < report.hits.len() {
+                if report.all { hint(mut v, p, "←→", "go to side") }
+                else { hint(mut v, p, "Enter", "go to peer") }
+            }
+            hint(mut v, p, "r", "refresh")
+            if width >= 52 {
+                if report.all { hint(mut v, p, "o", "selected") }
+                else { hint(mut v, p, "O", "all pairs") }
+            }
+            if !report.all && width >= 69 { hint(mut v, p, "Space", "details") }
+        }
+    }
+}

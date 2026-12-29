@@ -1,0 +1,134 @@
+namespace vein
+
+@derive(std.Json)
+struct Commit {
+    date: str,
+    subject: str,
+}
+
+@derive(std.Json, Copy)
+struct Distance {
+    ahead: u64,
+    behind: u64,
+}
+
+@derive(std.Json)
+struct Comparison {
+    name: str,
+    distance: Option<Distance>,
+    gone: bool = false,
+}
+
+@derive(std.Json)
+struct Inspection {
+    checkout: CheckoutInfo,
+    commit: Option<Commit> = .None,
+    primary: Option<Comparison> = .None,
+    upstream: Option<Comparison> = .None,
+    disk_bytes: Option<u64> = .None,
+    files: Option<LocalFiles> = .None,
+    removal_blocker: Option<Problem> = .None,
+    unavailable: Vec<str> = [],
+}
+
+fn disk_bytes(path: str) -> Option<u64> needs { std.sys.Process } {
+    let cmd = std.sys.command("du")
+    std.sys.arg(mut cmd, "-sB1")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, path)
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let out = read_output(cmd)?
+    if out.status != .Code(0) || out.stdout.is_empty() { return .None }
+    let .Ok(text) = try out.stdout.to_str() else { return .None }
+    let size: Option<u64> = try std.num.parse_u64(text.split("\t")[0])
+    size
+}
+
+priv fn latest(t: Tree) -> Option<Commit> needs { std.sys.Process } {
+    let out = probe_text(t.repo, ["log", "-1", "--no-notes", "--no-show-signature",
+        "--format=%cs%x00%s", t.head.clone(), "--"])?
+    let fields = out.split("\0")
+    if fields.len() != 2 { return .None }
+    .Some(Commit { date: fields[0].clone(), subject: fields[1].trim() })
+}
+
+priv fn distance(t: Tree, base: str) -> Option<Distance> needs { std.sys.Process } {
+    let out = probe_text(t.repo, ["rev-list", "--left-right", "--count", "${t.head}...$base", "--"])?
+    let counts = out.trim().split("\t")
+    if counts.len() != 2 { return .None }
+    let ahead: Option<u64> = try std.num.parse_u64(counts[0])
+    let behind: Option<u64> = try std.num.parse_u64(counts[1])
+    .Some(Distance { ahead: ahead?, behind: behind? })
+}
+
+priv fn compare_upstream(t: Tree, mut data: Inspection) needs { std.sys.Process } {
+    if t.branch.is_empty() { return }
+    let .Some(out) = probe_text(t.repo, ["for-each-ref", "--format=%(upstream)%00%(upstream:short)",
+        "refs/heads/${t.branch}"]) else { data.unavailable.push("upstream"); return }
+    let fields = out.trim().split("\0")
+    if fields.len() != 2 || fields[0].is_empty() { return }
+    let delta = distance(t, fields[0])
+    let gone = false
+    if delta.is_none() {
+        if read_output(probe(t.repo, ["show-ref", "--verify", "--quiet", fields[0].clone()])) is .Some(check) {
+            gone = check.status == .Code(1)
+        }
+        if !gone { data.unavailable.push("upstream") }
+    }
+    data.upstream = .Some(Comparison { name: fields[1].clone(), distance: move delta, gone })
+}
+
+// Review and details share a fresh registry entry, primary comparison and
+// removal checks. Only details need the commit, upstream and disk usage.
+fn check_checkout(mut selected: Tree) -> Inspection needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let trees = read_trees(selected.repo)
+    for row in trees {
+        if row.path != selected.path || row.branch != selected.branch { continue }
+        selected = row.clone()
+        let data = Inspection { checkout: info(row) }
+        if (try row.require_present()) is .Err(issue) {
+            data.removal_blocker = .Some(move issue)
+            if row.location is .Unverified { data.unavailable.push("checkout") }
+            return data
+        }
+        let link: Option<std.sys.Stat> = .None
+        if !row.primary() { link = .Some(linked_metadata(row)?) }
+        if can_compare_primary(row, trees[0]) {
+            let delta = distance(row, trees[0].head)
+            if delta is .Some(d) {
+                if !row.branch.is_empty() { selected.behind = .Some(d.ahead == 0 && d.behind > 0) }
+            } else { data.unavailable.push("primary") }
+            data.primary = .Some(Comparison { name: trees[0].label(), distance: move delta })
+        }
+        data.files = local_files(row.path)
+        if data.files is .Some(files) {
+            selected.changes = .Some(files.changed.len())
+            if (try check_removal(selected, !files.ignored.is_empty(), link)) is .Err(err) {
+                data.removal_blocker = .Some(move err)
+            }
+        } else {
+            data.unavailable.push("files")
+            data.removal_blocker = .Some(Problem { code: "unknown", message: "Cannot read Git status" })
+        }
+        data.checkout = info(selected)
+        return data
+    }
+    selected.changes = .None
+    selected.behind = .None
+    fail checkout_changed(selected.path)
+}
+
+fn inspect_checkout(mut selected: Tree, measure: bool = true) -> Inspection needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let data = check_checkout(mut selected)?
+    if !(selected.location is .Present) { return data }
+    if !selected.unborn() {
+        data.commit = latest(selected)
+        if data.commit.is_none() { data.unavailable.push("commit") }
+        compare_upstream(selected, mut data)
+    }
+    if measure {
+        data.disk_bytes = disk_bytes(selected.path)
+        if data.disk_bytes.is_none() { data.unavailable.push("disk_bytes") }
+    }
+    data
+}

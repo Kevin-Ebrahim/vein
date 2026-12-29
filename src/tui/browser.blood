@@ -1,0 +1,348 @@
+namespace vein
+
+@derive(Copy)
+enum Mode { Browse, Search, Pick, New, Existing, Details, Overlap, Confirm, Help }
+
+enum Msg {
+    Checked { generation: u64, index: u64, changes: Option<u64>, behind: Option<bool>, incomplete: bool = false },
+    Reviewed { generation: u64, index: u64, row: ReviewRow },
+    Read { id: u64, result: ReadResult },
+}
+
+struct Browser {
+    root: str,
+    home: str = "",
+    trees: Vec<Tree>,
+    failures: u64 = 0,
+    scan_errors: u64 = 0,
+    review: ReviewView = ReviewView {},
+    generation: u64 = 0,
+    pending: Set<u64> = Set.new(),
+    read_id: u64 = 0,
+    reading: Option<ReadKind> = .None,
+    visible: Vec<u64> = [],
+    cursor: u64 = 0,
+    mode: Mode = .Browse,
+    accepted: bool = false,
+    query: str = "",
+    origin: str = "",
+    note: str = "",
+    receipt: str = "",
+    launch: str = "",
+    branch: str = "",
+    details: Details = Details {},
+    shared: OverlapView = OverlapView {},
+    picker: Picker = Picker {},
+}
+
+fn Browser.selected_path(b: Browser) -> str {
+    if b.visible.is_empty() { "" } else { b.trees[b.visible[b.cursor]].path.clone() }
+}
+
+fn filter(mut b: Browser, preferred: str) {
+    b.visible = matching_rows(b.trees, b.home, b.query, if b.review.active { .Linked } else { .Browse })
+    b.cursor = 0
+    for i in 0..b.visible.len() {
+        if b.trees[b.visible[i]].path == preferred { b.cursor = i; break }
+    }
+}
+
+// Terminal navigation keys live in the Kitty private-use key range.
+fn edit_text(mut s: str, code: u32) -> bool {
+    if code == terminal.KEY_BACKSPACE {
+        if s.is_empty() { return false }
+        s = s[..s.floor_char_boundary(s.len() - 1)].clone()
+    } else if code >= 32 && code <= 0x10ffff && !(code >= 0xe000 && code <= 0xe0ff) {
+        s.push_scalar(code)
+    } else { return false }
+    true
+}
+
+fn reload(mut b: Browser, selected: str) needs { std.sys.Process, std.sys.Fs } {
+    b.generation += 1
+    b.review = ReviewView { active: b.review.active }
+    let result = inventory(b.root, true)
+    b.failures = result.failures.len()
+    b.trees = move result.trees
+    filter(mut b, selected)
+    if b.review.active && b.visible.is_empty() {
+        b.review = ReviewView {}
+        filter(mut b, selected)
+    }
+}
+
+fn add_checkout(mut b: Browser, branch: str, source: BranchSource) needs { std.sys.Process, std.sys.Fs } {
+    if !b.home.starts_with("/") { b.note = "HOME must be absolute"; return }
+    let t = b.trees[b.visible[b.cursor]]
+    let path = destination(b.home, t.name(), branch)
+    let req = Request { branch: branch.clone(), path: path.clone(), source: source }
+    let result = provision(t, req) catch {
+        err => { b.note = err.message.clone(); return },
+    }
+    if result.setup.issue(result.path) is .Some(issue) { b.note = issue.message.clone() }
+    b.mode = .Browse
+    b.query = ""
+    reload(mut b, result.path)
+}
+
+fn navigate(mut cursor: u64, count: u64, code: u32) {
+    if count == 0 { return }
+    if code == 'j' || code == terminal.KEY_DOWN {
+        if cursor + 1 < count { cursor += 1 }
+    } else if code == 'k' || code == terminal.KEY_UP {
+        if cursor > 0 { cursor -= 1 }
+    } else if code == 'g' || code == terminal.KEY_HOME { cursor = 0 }
+    else if code == 'G' || code == terminal.KEY_END { cursor = count - 1 }
+}
+
+fn jump_repo(mut b: Browser, forward: bool) {
+    let current = b.trees[b.visible[b.cursor]].repo.clone()
+    if forward {
+        for i in b.cursor+1..b.visible.len() {
+            if b.trees[b.visible[i]].repo != current { b.cursor = i; return }
+        }
+    } else if b.cursor > 0 {
+        b.cursor -= 1
+        let target = b.trees[b.visible[b.cursor]].repo.clone()
+        while b.cursor > 0 && b.trees[b.visible[b.cursor-1]].repo == target { b.cursor -= 1 }
+    }
+}
+
+fn window_start(cursor: u64, count: u64, room: u64) -> u64 {
+    let last_start = if count > room { count - room } else { 0u64 }
+    if cursor > room / 2 { std.num.min(last_start, cursor - room / 2) } else { 0u64 }
+}
+
+fn preview_removal(mut b: Browser) -> tui.Action needs { std.sys.Process, std.sys.Fs } {
+    b.receipt = plan_removal(b.trees[b.visible[b.cursor]]) catch {
+        err => { b.note = err.message.clone(); return .Redraw },
+    }
+    b.mode = .Confirm
+    .Redraw
+}
+
+fn browse_key(mut b: Browser, code: u32) -> tui.Action needs { std.sys.Process, std.sys.Fs } {
+    if code == 'q' { return .Quit }
+    if code == '?' {
+        b.picker = action_picker(!b.visible.is_empty())
+        b.mode = .Help
+        return .Redraw
+    }
+    if code == '/' {
+        b.origin = b.selected_path()
+        b.mode = .Search
+        return .Redraw
+    }
+    if code == terminal.KEY_ESCAPE && !b.query.is_empty() {
+        let preferred = b.selected_path()
+        b.query = ""
+        filter(mut b, preferred)
+        return .Redraw
+    }
+    if code == 'r' {
+        let path = b.selected_path()
+        reload(mut b, path)
+        return .Redraw
+    }
+    if b.visible.is_empty() { return .Redraw }
+    if code == 'c' { toggle_review(mut b) }
+    else if code == 'n' { b.branch = ""; b.mode = .New }
+    else if code == 'b' {
+        let .Some(names) = available_branches(b.trees[b.visible[b.cursor]].repo) else {
+            b.note = "Cannot list branches"
+            return .Redraw
+        }
+        if names.is_empty() { b.note = "No unused local branches"; return .Redraw }
+        b.picker = branch_picker(move names)
+        b.mode = .Existing
+    } else if code == ' ' { start_read(mut b, .Details) }
+    else if code == 'o' { start_read(mut b, .Overlap) }
+    else if code == 'O' { start_read(mut b, .AllPairs) }
+    else if code == 's' { start_read(mut b, .Size) }
+    else if code == 'd' {
+        let t = b.trees[b.visible[b.cursor]]
+        if !b.pending.contains(b.visible[b.cursor]) { b.note = removal_block(t) }
+        if !b.note.is_empty() { return .Redraw }
+        return preview_removal(mut b)
+    } else if code == terminal.KEY_ENTER || code == 't' {
+        let t = b.trees[b.visible[b.cursor]]
+        let _ = revalidate(t) catch { err => { b.note = err.message.clone(); return .Redraw } }
+        b.launch = if code == 't' { "shell" } else { "nvim" }
+        return .Quit
+    } else if code == terminal.KEY_RIGHT || code == terminal.KEY_LEFT {
+        jump_repo(mut b, code == terminal.KEY_RIGHT)
+    } else { navigate(mut b.cursor, b.visible.len(), code) }
+    .Redraw
+}
+
+// Paste is text only. Never dispatch it as shortcuts or confirmation keys.
+fn input_text(mut b: Browser, text: str, clear: bool) -> tui.Action {
+    if b.mode is .Search || b.mode is .Pick {
+        let path = b.selected_path()
+        if clear { b.query = "" }
+        b.query.push(text)
+        filter(mut b, path)
+    } else if b.mode is .New {
+        if clear { b.branch = "" }
+        b.branch.push(text)
+    } else if b.mode is .Help || b.mode is .Existing {
+        if clear { b.picker.query = "" }
+        b.picker.query.push(text)
+        narrow(mut b.picker)
+    } else { return .None }
+    b.note = ""
+    .Redraw
+}
+
+fn paste(mut b: Browser, span: std.bytes.Span, rx: [u8]) -> tui.Action {
+    let start = span.off.to_u64()
+    let end = start + span.len.to_u64()
+    if end > rx.len() { return .None }
+    let .Ok(value) = try std.text.from_utf8_slice(rx[start..end]) else { return .None }
+    let text = value.trim_end()
+    if terminal.has_term_hazard(text) { return .None }
+    input_text(mut b, text, false)
+}
+
+fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action needs { std.sys.Process, std.sys.Fs } {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if mods == terminal.MOD_CTRL && code == 'c' { return .Quit }
+    if mods == terminal.MOD_CTRL && code == 'u' { return input_text(mut b, "", true) }
+    if mods != 0 && mods != terminal.MOD_SHIFT { return .None }
+    b.note = ""
+    if b.reading is .Some(.Size) {
+        cancel_read(mut b)
+        if code == terminal.KEY_ESCAPE { return .Redraw }
+    }
+    if b.mode is .Details || b.mode is .Overlap {
+        let current = if b.mode is .Details { ' ' } else if b.shared.report.all { 'O' } else { 'o' }
+        if code == terminal.KEY_ESCAPE || code == 'q' || code == current {
+            cancel_read(mut b)
+            b.mode = .Browse
+            b.details = Details {}
+            b.shared = OverlapView {}
+        } else if code == 'r' || code == ' ' || code == 'o' || code == 'O' {
+            return browse_key(mut b, if code == 'r' { current } else { code })
+        } else if b.mode is .Details {
+            navigate(mut b.details.cursor, b.details.lines.len(), code)
+        } else if code == terminal.KEY_ENTER || (b.shared.report.all && (code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT)) {
+            jump_to_peer(mut b, code == terminal.KEY_LEFT)
+            if b.mode is .Browse { b.shared = OverlapView {} }
+        } else {
+            let count = b.shared.len()
+            navigate(mut b.shared.cursor, count, code)
+        }
+        return .Redraw
+    }
+    if b.mode is .Confirm {
+        b.mode = .Browse
+        if code == 'y' && kind == terminal.KEY_PRESS {
+            let t = b.trees[b.visible[b.cursor]]
+            remove_checked(t, b.receipt) catch { err => b.note = err.message.clone() }
+            if b.note.is_empty() {
+                b.note = "Removed checkout · kept ${t.branch}"
+                let preferred = t.repo.clone()
+                if b.review.active {
+                    if b.cursor+1 < b.visible.len() { preferred = b.trees[b.visible[b.cursor+1]].path.clone() }
+                    else if b.cursor > 0 { preferred = b.trees[b.visible[b.cursor-1]].path.clone() }
+                } else { b.query = "" }
+                reload(mut b, preferred)
+            }
+        }
+        return .Redraw
+    }
+    if b.mode is .Existing || b.mode is .Help {
+        if code == terminal.KEY_ESCAPE || (b.mode is .Help && code == '?') { b.mode = .Browse }
+        else if code == terminal.KEY_ENTER {
+            if b.picker.matches.get_cloned(b.picker.cursor) is .Some(index) {
+                let item = b.picker.items[index]
+                if b.mode is .Help {
+                    let action = item.code
+                    b.mode = .Browse
+                    return browse_key(mut b, action)
+                }
+                let branch = item.label.clone()
+                add_checkout(mut b, branch, .Existing)
+            }
+        } else { pick_key(mut b.picker, code) }
+        return .Redraw
+    }
+    if b.mode is .New {
+        if code == terminal.KEY_ESCAPE { b.mode = .Browse }
+        else if code == terminal.KEY_ENTER {
+            let branch = b.branch.clone()
+            add_checkout(mut b, branch, .New)
+        } else { let _ = edit_text(mut b.branch, code) }
+        return .Redraw
+    }
+    if b.mode is .Search || b.mode is .Pick {
+        if b.mode is .Pick {
+            if code == terminal.KEY_ESCAPE { return .Quit }
+            if code == terminal.KEY_ENTER {
+                if b.visible.is_empty() { return .None }
+                b.accepted = true
+                return .Quit
+            }
+        }
+        if code == terminal.KEY_ENTER { b.mode = .Browse; return .Redraw }
+        if code == terminal.KEY_ESCAPE {
+            b.mode = .Browse
+            b.query = ""
+            let origin = b.origin.clone()
+            filter(mut b, origin)
+        } else if edit_text(mut b.query, code) {
+            let path = b.selected_path()
+            filter(mut b, path)
+        } else if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+            navigate(mut b.cursor, b.visible.len(), code)
+        }
+        return .Redraw
+    }
+    if b.review.active { return review_key(mut b, code) }
+    browse_key(mut b, code)
+}
+
+fn browse(mut b: Browser) -> i32 needs { std.tasks.Tasks, terminal.TermWakeSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let config = tui.RunConfig { title: "Vein", mouse: false }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    rt.set_ground_follow(true)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    let requests = std.sync.Channel.new<ScanRequest>(1)
+    defer std.sync.Channel.release(requests)
+    let reads = std.sync.Channel.new<Option<ReadRequest>>(1)
+    defer std.sync.Channel.release(reads)
+    enqueue_scan(mut b, requests)
+    let waker = wake.waker()
+    let status = 0i32
+    scope {
+        let worker = fork { watch_latest(requests) { req => refresh_rows(req, inbox, waker) } }
+        let reader = fork { watch_latest(reads) { req =>
+            if req is .Some(job) {
+                let result = run_read(job)
+                let _ = inbox.send(move result)
+                let _ = waker.wake()
+            }
+        } }
+        status = tui.run(
+            mut rt, mut b, config, wake, inbox,
+            { mut s, mut v => draw(s, mut v) },
+            { mut s, move msg => apply_update(mut s, move msg) },
+            { mut s, ev, rx =>
+                if ev is .Paste { span } { return paste(mut s, span, rx) }
+                let generation = s.generation
+                let read_id = s.read_id
+                let action = handle(mut s, ev)
+                if generation != s.generation { enqueue_scan(mut s, requests) }
+                if read_id != s.read_id { replace_request(reads, read_request(s)) }
+                action
+            },
+        )
+        std.tasks.Task.cancel(move worker)
+        std.tasks.Task.cancel(move reader)
+    }
+    status
+}

@@ -1,0 +1,95 @@
+namespace vein
+
+// The whole claim lives in Git's lock reason. Only accept exact encodings that
+// Vein writes. An unfamiliar reason remains an independent lock.
+struct Claim {
+    owner: str = "",
+    reserved: Vec<str> = [],
+}
+
+fn Claim.reason(c: Claim) -> str {
+    if c.reserved.is_empty() { return "vein:${c.owner}" }
+    "vein:${c.owner} ${std.json.encode(c.reserved)}"
+}
+
+fn covers_path(root: str, path: str) -> bool {
+    root == "." || root == path || path.starts_with("$root/")
+}
+
+// Claims are normalized, so at most one declared scope covers a given path.
+// A claim for src/card does not make unrelated edits under src reserved.
+fn Claim.scope_for(c: Claim, path: str) -> str {
+    for scope in c.reserved {
+        if covers_path(scope, path) { return scope.clone() }
+    }
+    ""
+}
+
+fn scopes_intersect(first: str, second: str) -> bool {
+    covers_path(first, second) || covers_path(second, first)
+}
+
+fn invalid_reservation() -> Problem {
+    Problem { code: "invalid_reservation", message: "Invalid path reservation",
+        hint: "Reserve up to 32 literal repository-relative files or directories. Exclude .git, .. and the repository root." }
+}
+
+fn make_claim(owner: str, paths: Vec<str>) -> Claim from {} fails { Problem } {
+    if owner.is_empty() && paths.is_empty() { return Claim {} }
+    check_owner(owner)?
+    if paths.len() > 32 { fail invalid_reservation() }
+    let normalized: Vec<str> = []
+    for path in paths {
+        if !valid_overlap_path(path) || path.split("/").contains(".git") { fail invalid_reservation() }
+        let relative = std.path.normalize(path)
+        if relative == "." || relative.is_empty() { fail invalid_reservation() }
+        normalized.push(move relative)
+    }
+    normalized.sort()
+    let c = Claim { owner: owner.clone() }
+    for path in move normalized {
+        if !c.reserved.any({ parent => covers_path(parent, path) }) { c.reserved.push(move path) }
+    }
+    if c.reason().len() > 4096 {
+        fail Problem { code: "invalid_reservation", message: "Claim exceeds 4096 bytes", hint: "Use fewer or shorter paths." }
+    }
+    c
+}
+
+fn Tree.claim(t: Tree) -> Claim {
+    let .Some(reason) = t.lock else { return Claim {} }
+    if !reason.starts_with("vein:") || reason.len() > 4096 { return Claim {} }
+    let label = reason[5..]
+    if valid_owner(label) { return Claim { owner: label.clone() } }
+    let .Ok(space) = try label.find(" ") else { return Claim {} }
+    let .Ok(paths) = try std.json.decode<Vec<str>>(label[space+1..]) else { return Claim {} }
+    let .Ok(claim) = try make_claim(label[..space].clone(), paths) else { return Claim {} }
+    if claim.reason() != reason { return Claim {} }
+    claim
+}
+
+fn existing_claim(t: Tree, requested: Claim) -> Claim fails { Problem } {
+    let stored = t.claim()
+    if !requested.reserved.is_empty() && requested.reserved != stored.reserved {
+        fail Problem { code: "reservation_mismatch", message: "The existing claim reserves different paths",
+            path: t.path.clone(), hint: "Inspect the claim. Retry without --reserve to keep it, or release and claim again." }
+    }
+    stored
+}
+
+// Run while holding the common Git directory's writer lock. Missing checkouts
+// can be on an unmounted disk, so their reservations still count.
+fn check_reservations(c: Claim, trees: Vec<Tree>) fails { Problem } {
+    if c.reserved.is_empty() { return }
+    for t in trees {
+        let peer = t.claim()
+        for path in peer.reserved {
+            for request in c.reserved {
+                if !scopes_intersect(path, request) { continue }
+                fail Problem { code: "reserved", message: "@${peer.owner} reserved $path", path: t.path.clone(),
+                    conflict: .Some(Conflict { owner: peer.owner.clone(), reserved: path.clone(), requested: request.clone() }),
+                    hint: "Inspect that checkout and coordinate with its owner or choose a different path." }
+            }
+        }
+    }
+}

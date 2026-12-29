@@ -1,0 +1,220 @@
+namespace vein
+
+// Shared by the inventory, action picker and inspector. Keep the cursor and words
+// visible in monochrome as well as in light and dark terminals.
+@derive(Copy)
+struct Ink {
+    accent: ui.tokens.PackedColor = ui.tokens.PackedColor.hex(0xff8ca3),
+    muted: ui.tokens.PackedColor = ui.tokens.PackedColor.hex(0x9cabbf),
+    owner: ui.tokens.PackedColor = ui.tokens.PackedColor.hex(0xa0c7fa),
+    warning: ui.tokens.PackedColor = ui.tokens.PackedColor.hex(0xffcc83),
+    focus: ui.tokens.PackedColor = ui.tokens.PackedColor.hex(0x382935),
+    rule: ui.tokens.PackedColor = ui.tokens.PackedColor.hex(0x465262),
+}
+
+fn ink(v: tui.View<Msg>) -> Ink {
+    if v.theme().mode is .Light {
+        return Ink {
+            accent: ui.tokens.PackedColor.hex(0xa11741), muted: ui.tokens.PackedColor.hex(0x475467),
+            owner: ui.tokens.PackedColor.hex(0x145795), warning: ui.tokens.PackedColor.hex(0x844705),
+            focus: ui.tokens.PackedColor.hex(0xffe5ed), rule: ui.tokens.PackedColor.hex(0xb4bdca),
+        }
+    }
+    Ink {}
+}
+
+fn page_box(compact: bool) -> tui.Box {
+    tui.Box { width: .Fill, height: .Fill, padding: .all(if compact { 0 } else { 1 }) }
+}
+
+fn room_for(height: u64, overhead: u64) -> u64 {
+    if height > overhead { height - overhead } else { 1 }
+}
+
+fn heading(mut v: tui.View<Msg>, p: Ink, title: str, count: u64, cursor: u64, failures: u64 = 0, editing: bool = false) {
+    let position = if count == 0 { 0u64 } else { cursor + 1 }
+    v.row(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
+        v.text(" ◆ vein  ", .{ foreground: p.accent, bold: true })
+        if editing {
+            v.text_untrusted("/ $title▏", .{ width: .Fill, foreground: p.accent, cut: .Left, bold: true })
+        } else { v.text_untrusted(title, .{ width: .Fill, foreground: p.muted, cut: .Middle }) }
+        if failures > 0 { v.text(" partial ($failures)", .{ foreground: p.warning, bold: true }) }
+        v.text("  $position / $count ", .{ foreground: p.muted })
+    }
+}
+
+fn hint(mut v: tui.View<Msg>, p: Ink, key: str, label: str) {
+    v.text(" $key", .{ bold: true, foreground: p.accent })
+    v.text(" $label ", .{ foreground: p.muted })
+}
+
+fn cursor_mark(mut v: tui.View<Msg>, p: Ink, selected: bool) {
+    v.text(if selected { " › " } else { "   " }, .{ foreground: p.accent, bold: true })
+}
+
+// Narrow panes keep both the change count and ownership visible.
+priv fn row_status(t: Tree, narrow: bool, show_owner: bool) -> str {
+    if !(t.location is .Present) { return t.location.label() }
+    let owner = t.owner()
+    let status = t.status()
+    if show_owner && !owner.is_empty() {
+        return if t.behind == .Some(true) { "$status · behind" } else { status }
+    }
+    if !narrow && owner.is_empty() { return t.summary() }
+    if !t.locked() {
+        if t.behind == .Some(true) && t.changes == .Some(0) { return "behind" }
+        return status
+    }
+    let tag = if owner.is_empty() { "locked" } else { "@$owner" }
+    if !narrow { return "$status · $tag" }
+    if t.changes is .Some(n) {
+        if n == 0 { return tag }
+        return "$n* $tag"
+    }
+    "? $tag"
+}
+
+fn draw_list(b: Browser, p: Ink, compact: bool, room: u64, mut v: tui.View<Msg>) {
+    let width = v.width()
+    let count = b.visible.len()
+    let start = window_start(b.cursor, count, room)
+    let end = std.num.min(count, start + room)
+    let repo_width = if width < 36 { 0u16 } else { std.num.min(22u16, width / 4) }
+    let wide = width >= 100 && !b.review.active
+    let narrow = width < 68
+    let status_width: u16 = if width < 36 { 10 } else if narrow { 14 } else if wide { 22 } else { 23 }
+    if !compact {
+        v.row(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
+            v.spacer(.Fixed(3), .Fixed(1))
+            if repo_width > 0 { v.text("REPOSITORY", .{ width: .Fixed(repo_width), foreground: p.muted }) }
+            v.text("BRANCH", .{ width: .Fill, foreground: p.muted })
+            if b.review.active && !narrow { v.text(" AHEAD  ", .{ width: .Fixed(8), foreground: p.muted }) }
+            v.text(if b.review.active { " REMOVAL" } else { " STATUS" }, .{ width: .Fixed(status_width), foreground: p.muted })
+            if wide {
+                v.text(" OWNER", .{ width: .Fixed(16), foreground: p.muted })
+                v.text("     HEAD ", .{ foreground: p.muted })
+            }
+        }
+    }
+    v.col(.{ width: .Fill, height: .Fill, clip: true }) { mut v =>
+        if count == 0 {
+            let empty = if b.failures > 0 { " Could not read all repositories" } else { " No Git worktrees found" }
+            v.text(if b.trees.is_empty() { empty } else { " No matching worktrees" }, .{ bold: true })
+            v.text(if b.trees.is_empty() { " Check the root and press r to refresh." } else if b.mode is .Pick { " Ctrl-U clears the filter." } else { " Esc clears the filter." }, .{ foreground: p.muted })
+        }
+        for i in start..end {
+            let t = b.trees[b.visible[i]]
+            let selected = i == b.cursor
+            let first = i == start || b.trees[b.visible[i-1]].repo != t.repo
+            let last = i + 1 == count || b.trees[b.visible[i+1]].repo != t.repo
+            let bg = if selected { p.focus } else { ui.tokens.PackedColor.default() }
+            let fg = if selected { p.accent } else { ui.tokens.PackedColor.default() }
+            let pending = b.pending.contains(b.visible[i])
+            let warn = !pending && (!(t.location is .Present) || t.changes != .Some(0) || t.locked())
+            let owner = t.owner()
+            let status = if pending && (wide || !t.locked()) { "checking…" } else { row_status(t, narrow, wide) }
+            v.row(.{ width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
+                cursor_mark(mut v, p, selected)
+                if repo_width > 0 {
+                    if first {
+                        v.text_untrusted(t.name(), .{ width: .Fixed(repo_width-1), cut: .Middle, bold: true })
+                        v.spacer(.Fixed(1), .Fixed(1))
+                    } else {
+                        v.text(if last { "╰─ " } else { "├─ " }, .{ width: .Fixed(repo_width), align: .End, foreground: p.muted })
+                    }
+                }
+                v.text_untrusted(t.label(), .{ width: .Fill, cut: .Middle, foreground: fg, bold: selected })
+                if b.review.active {
+                    draw_review_cells(b, b.visible[i], status_width, narrow, p, mut v)
+                } else {
+                    v.text_untrusted(" $status", .{ width: .Fixed(status_width), foreground: if warn { p.warning } else { p.muted }, cut: .Middle })
+                }
+                if wide {
+                    v.text_untrusted(if owner.is_empty() { "" } else { " @$owner" }, .{ width: .Fixed(16), cut: .Middle, foreground: p.owner })
+                    v.text_untrusted(" ${short_head(t)} ", .{ width: .Fixed(10), foreground: p.muted, align: .End })
+                }
+            }
+        }
+    }
+}
+
+fn draw_prompt(b: Browser, p: Ink, mut v: tui.View<Msg>) {
+    let t = b.trees[b.visible[b.cursor]]
+    if b.mode is .Confirm {
+        v.text_untrusted(" Remove ${t.name()} / ${t.label()}?", .{ width: .Fill, foreground: p.warning, bold: true, cut: .Middle })
+        v.text_untrusted(" ${short_path(b.home, t.path)}", .{ width: .Fill, cut: .Left })
+        v.text(" y remove · Esc cancel · branch kept", .{ foreground: p.accent, bold: true })
+    } else {
+        let path = destination(b.home, t.name(), b.branch)
+        v.text_untrusted(" New from ${t.label()} · ${short_head(t)}", .{ width: .Fill, cut: .Middle, foreground: p.muted })
+        v.text_untrusted(" Branch  ${b.branch}▏", .{ width: .Fill, foreground: p.accent, bold: true, cut: .Left })
+        if !b.note.is_empty() {
+            v.text_untrusted(" ${b.note}", .{ width: .Fill, foreground: p.warning })
+        } else if b.branch.is_empty() {
+            v.text(" Enter create   Esc cancel", .{ foreground: p.muted })
+        } else {
+            v.text_untrusted(" → ${short_path(b.home, path)}", .{ width: .Fill, cut: .Left })
+        }
+    }
+}
+
+fn draw_footer(b: Browser, p: Ink, mut v: tui.View<Msg>) {
+    let width = v.width()
+    if b.mode is .Confirm || b.mode is .New { draw_prompt(b, p, mut v); return }
+    let path = short_path(b.home, b.selected_path())
+    v.text_untrusted(" $path", .{ width: .Fill, foreground: p.muted, cut: .Middle })
+    if b.mode is .Search || b.mode is .Pick {
+        v.row(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
+            hint(mut v, p, "↑↓", "select")
+            hint(mut v, p, "Enter", if b.mode is .Pick { "pick" } else { "apply" })
+            if width >= 52 { hint(mut v, p, "Ctrl-U", "clear") }
+            hint(mut v, p, "Esc", "cancel")
+        }
+        return
+    }
+    if !b.note.is_empty() {
+        v.text_untrusted(" ${b.note}", .{ width: .Fill, foreground: p.warning })
+        return
+    }
+    v.row(.{ width: .Fill, height: .Fixed(1), clip: true }) { mut v =>
+        if !b.visible.is_empty() && width >= 36 { hint(mut v, p, "Enter", "open") }
+        if b.query.is_empty() { hint(mut v, p, "/", "find") } else { hint(mut v, p, "Esc", "clear") }
+        if !b.visible.is_empty() {
+            if width >= 59 { hint(mut v, p, "Space", "details") }
+            if width >= 70 { hint(mut v, p, "o", "overlap") }
+            if width >= 90 { hint(mut v, p, "c", "cleanup") }
+            if width >= 98 { hint(mut v, p, "n", "new") }
+            if width >= 107 { hint(mut v, p, "b", "branch") }
+            if width >= 79 { hint(mut v, p, "t", "shell") }
+            if width >= 128 { hint(mut v, p, "d", "remove") }
+        }
+        hint(mut v, p, "?", "actions")
+        if width >= 44 { hint(mut v, p, "q", "quit") }
+    }
+}
+
+fn draw(b: Browser, mut v: tui.View<Msg>) {
+    let p = ink(v)
+    let height = v.height().to_u64()
+    let compact = height < 15 || v.width() < 52
+    if b.mode is .Existing || b.mode is .Help { draw_picker(b, p, compact, mut v); return }
+    if b.reading.is_some() && (b.mode is .Details || b.mode is .Overlap) {
+        draw_loading(b, p, compact, mut v)
+        return
+    }
+    if b.mode is .Overlap { draw_shared(b, p, compact, mut v); return }
+    if b.mode is .Details { draw_details(b, p, compact, mut v); return }
+    let prompt = b.mode is .Confirm || b.mode is .New
+    let overhead = if compact { 3u64 } else { 8u64 }
+    let room = room_for(height, overhead + if prompt && (compact || !b.review.active) { 1 } else { 0 })
+    let searching = b.mode is .Search || b.mode is .Pick
+    let title = if searching { b.query.clone() } else if b.review.active { review_title(b, compact) } else if b.query.is_empty() { short_path(b.home, b.root) } else { "/ ${b.query}" }
+    v.col(page_box(compact)) { mut v =>
+        heading(mut v, p, title, b.visible.len(), b.cursor, b.failures + b.scan_errors, searching)
+        if !compact && !b.review.active { v.spacer(.Fill, .Fixed(1)) }
+        draw_list(b, p, compact, room, mut v)
+        if !compact { v.divider(.{ foreground: p.rule }) }
+        if b.review.active && !prompt { draw_review_footer(b, p, compact, mut v) }
+        else { draw_footer(b, p, mut v) }
+    }
+}

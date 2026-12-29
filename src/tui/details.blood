@@ -1,0 +1,52 @@
+namespace vein
+
+fn inspect(mut selected: Tree) -> Details needs { std.sys.Process, std.sys.Fs } {
+    let data = inspect_checkout(mut selected) catch {
+        issue => {
+            let d = Details {}
+            d.add("Checkout", issue.message, true)
+            return d
+        },
+    }
+    detail_lines(selected, data)
+}
+
+fn draw_details(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
+    let t = b.trees[b.visible[b.cursor]]
+    let d = b.details
+    let room = room_for(v.height().to_u64(), if compact { 3 } else { 7 })
+    let count = d.lines.len()
+    let start = window_start(d.cursor, count, room)
+    let end = std.num.min(count, start + room)
+    let scroll = count > room
+    let owner = t.owner()
+    let suffix = if owner.is_empty() { "" } else { "  @$owner" }
+    let title = "${t.name()} / ${t.label()}$suffix"
+    v.col(page_box(compact)) { mut v =>
+        heading(mut v, p, title, count, d.cursor)
+        v.text_untrusted(" ${short_path(b.home, t.path)}", .{ width: .Fill, foreground: p.muted, cut: .Left })
+        if !compact { v.spacer(.Fill, .Fixed(1)) }
+        v.col(.{ width: .Fill, height: .Fill, clip: true }) { mut v =>
+            for i in start..end {
+                let line = d.lines[i]
+                let selected = scroll && d.cursor == i
+                let bg = if selected { p.focus } else { ui.tokens.PackedColor.default() }
+                v.row(.{ width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
+                    if !line.label.is_empty() {
+                        v.text(if selected { "›${line.label}" } else { " ${line.label}" }, .{ width: .Fixed(11), foreground: if line.warning { p.warning } else { p.muted }, bold: true })
+                    } else {
+                        cursor_mark(mut v, p, selected)
+                    }
+                    v.text_untrusted(line.value, .{ width: .Fill, cut: .Middle })
+                }
+            }
+        }
+        if !compact { v.divider(.{ foreground: p.rule }) }
+        v.row(.{ width: .Fill, height: .Fixed(1), clip: true }) { mut v =>
+            hint(mut v, p, "Esc", "back")
+            if scroll { hint(mut v, p, "↑↓", "scroll") }
+            hint(mut v, p, "r", "refresh")
+            if !compact { hint(mut v, p, "o", "overlap") }
+        }
+    }
+}

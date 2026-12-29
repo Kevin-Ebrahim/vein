@@ -1,0 +1,38 @@
+namespace vein
+
+test "an unpopulated checkout and a missing registration cannot be resumed as ready" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-retry")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        let path = temp.join("unfinished")?
+        let row = checkout(repo)?
+        let req = Request { branch: "topic", path: path.clone(), owner: "one", source: .Ensure }
+        assert ok(git(repo, ["worktree", "add", "--no-checkout", "--lock", "--reason", "vein:one", "-b", "topic", path.clone()])?)
+        assert (try provision(row, req)) is .Err(e) && e.code == "incomplete_checkout"
+        assert (try setup_existing(checkout(path)?, "one")) is .Err(e) && e.code == "incomplete_checkout"
+        assert ok(git(repo, ["worktree", "unlock", path.clone()])?)
+        std.sys.Fs.remove_tree(path)?
+        assert (try provision(row, req)) is .Err(e) && e.code == "missing"
+    }
+}
+
+test "failed branch creation leaves a retryable destination" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-retry")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        let t = checkout(repo)?
+        assert ok(git(repo, ["branch", "feat"])?)
+        let req = Request { source: .Ensure, branch: "feat/a", path: temp.join("feat-a")? }
+        assert (try provision(t, req, true)) is .Err(e) && e.code == "branch_conflict"
+        assert (try provision(t, req)).is_err()
+        assert !std.sys.Fs.exists(req.path)?
+        assert ok(git(repo, ["branch", "-m", "feat", "old"])?)
+        assert provision(t, req)?.strategy is .Create
+    }
+}

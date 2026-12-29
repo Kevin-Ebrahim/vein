@@ -1,0 +1,138 @@
+namespace vein
+
+test "index flags cannot hide edits from removal" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-flags")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        let path = temp.join("work")?
+        assert create_tree(scan(repo)[0], "topic", path).is_empty()
+        let file = std.path.join(path, ".gitignore")
+        for flag in ["assume-unchanged", "skip-worktree"] {
+            assert ok(git(path, ["update-index", "--$flag", ".gitignore"])?)
+            std.sys.write_text(file, "local edits\n")?
+            let row = scan(repo)[1].clone()
+            assert row.changes == .Some(0)
+            assert (try plan_removal(row)).is_err()
+            assert std.sys.Fs.read_text(file)? == "local edits\n"
+            std.sys.write_text(file, ".env\n")?
+            assert ok(git(path, ["update-index", "--no-$flag", ".gitignore"])?)
+        }
+    }
+}
+
+test "clean status during a bisect does not permit removal" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-bisect")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        let path = temp.join("work")?
+        assert create_tree(scan(repo)[0], "topic", path).is_empty()
+        assert ok(git(path, ["bisect", "start", "--no-checkout"])?)
+        let row = scan(repo)[1].clone()
+        assert row.changes == .Some(0)
+        assert (try plan_removal(row)).is_err()
+        assert ok(git(path, ["bisect", "reset"])?)
+    }
+}
+
+test "an old confirmation cannot remove a recreated checkout of the same commit" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-confirm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        let path = temp.join("work")?
+        assert create_tree(scan(repo)[0], "topic", path).is_empty()
+        let t = scan(repo)[1].clone()
+        let receipt = plan_removal(t)?
+        assert ok(git(repo, ["worktree", "remove", path.clone()])?)
+        assert ok(git(repo, ["worktree", "add", path.clone(), "topic"])?)
+        let failure = try remove_checked(t, receipt)
+        assert failure is .Err(e) && e.code == "changed_checkout"
+        assert std.sys.Fs.exists(path)?
+        let new_receipt = plan_removal(t)?
+        advance(path)?
+        assert (try remove_checked(t, new_receipt)).is_err()
+        assert std.sys.Fs.exists(path)?
+    }
+}
+
+test "removal detects nested Git history and unindexed case twins hidden by status" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-hidden")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        std.sys.Fs.create_dir(std.path.join(repo, "sub"))?
+        std.sys.write_text(std.path.join(repo, "sub/tracked"), "tracked")?
+        assert ok(git(repo, ["add", "sub/tracked"])?)
+        advance(repo)?
+        let path = temp.join("work")?
+        assert create_tree(scan(repo)[0], "topic", path).is_empty()
+        let row = scan(repo)[1].clone()
+        let receipt = plan_removal(row)?
+        assert ok(git(repo, ["config", "core.ignoreCase", "true"])?)
+        let twin = std.path.join(path, "sub/TRACKED")
+        std.sys.write_text(twin, "private")?
+        assert (try remove_checked(row, receipt)).is_err()
+        assert std.sys.Fs.read_text(twin)? == "private"
+        std.sys.Fs.remove(twin)?
+        let sub = std.path.join(path, "sub")
+        assert ok(git(sub, ["init", "-b", "private"])?)
+        advance(sub)?
+        assert (try remove_checked(row, receipt)).is_err()
+        assert ok(git(sub, ["show-ref", "--verify", "refs/heads/private"])?)
+    }
+}
+
+test "only clean attached linked checkouts can enter confirmation" {
+    let t = Tree { repo: "/main", path: "/main", changes: .Some(0), branch: "main" }
+    assert !removal_block(t).is_empty()
+    t.path = "/other"
+    assert !removal_block(t).is_empty()
+    t.head = "abc"
+    assert removal_block(t).is_empty()
+    t.lock = .Some("")
+    assert !removal_block(t).is_empty()
+    t.lock = .None
+    t.changes = .None
+    assert !removal_block(t).is_empty()
+    t.changes = .Some(0)
+    t.branch = ""
+    assert !removal_block(t).is_empty()
+}
+
+test "removal protects detached commits held only by a linked HEAD reflog" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-reflog")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        let path = temp.join("topic")?
+        init_repo(repo)?
+        assert create_tree(checkout(repo)?, "topic", path).is_empty()
+        advance(path, "first")?
+        assert ok(git(path, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "--amend", "--allow-empty", "-m", "second"])?)
+        let t = checkout(path)?
+        let prior = plan_removal(t)?
+        assert ok(git(path, ["switch", "--detach"])?)
+        advance(path, "scratch")?
+        let scratch = checkout(path)?.head.clone()
+        assert ok(git(path, ["switch", "topic"])?)
+        assert (try plan_removal(t)) is .Err(e) && e.code == "private_history"
+        assert (try remove_checked(t, prior)) is .Err(e) && e.code == "private_history"
+        assert ok(git(repo, ["branch", "preserved", scratch.clone()])?)
+        let receipt = plan_removal(t)?
+        assert ok(git(path, ["update-ref", "refs/worktree/keep", scratch.clone()])?)
+        assert (try remove_checked(t, receipt)) is .Err(e) && e.code == "private_refs"
+        assert ok(git(path, ["show-ref", "--verify", "refs/worktree/keep"])?)
+    }
+}

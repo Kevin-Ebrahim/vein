@@ -1,0 +1,95 @@
+namespace vein
+
+fn launch(dir: str, app: str) -> u8 needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let program = if app == "shell" { std.sys.Env.var("SHELL") ?? "/bin/sh" } else { "nvim" }
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(program))]
+    if app == "nvim" { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str("."))) }
+    let cmd = std.sys.RawCommand { argv: move argv, cwd: dir.clone() }
+    let result = std.sys.run_raw_inherit(cmd, .{
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })?
+    if result is .Code(code) { code } else { 1 }
+}
+
+// Git lists the primary first even when the user opened a linked checkout.
+fn focus_startup(mut b: Browser, explicit_root: str, cwd: str) {
+    let preferred = ""
+    for t in b.trees {
+        if !(t.location is .Present) { continue }
+        if t.path == explicit_root {
+            preferred = t.path.clone()
+            break
+        }
+        if t.path.len() > preferred.len() && (t.path == cwd || std.path.is_under_in(.Posix, cwd, t.path)) {
+            preferred = t.path.clone()
+        }
+    }
+    filter(mut b, preferred)
+}
+
+fn run() -> u8 needs { PickerFd, std.tasks.Tasks, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let json = flag_requested(args, "--json")
+    let o = cli.parse_bytes<Options>(std.os.args_bytes()) catch {
+        u => {
+            if u.kind is .Help { return write_reply(manual(json, help_topic(args)))? }
+            if u.kind is .Version { return write_reply(response("version", json, "0.1.0", "vein 0.1.0\n"))? }
+            return write_reply(rejected("vein", json, usage(u.message.lines().get_cloned(0) ?? "Invalid argument")))?
+        },
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let first = o.words.get_cloned(0) ?? ""
+    if first == "help" {
+        if o.words.len() > 2 { return write_reply(rejected("help", json, usage("Expected one help topic")))? }
+        return write_reply(manual(json, o.words.get_cloned(1) ?? ""))?
+    }
+    if redirected_git() {
+        return write_reply(rejected("vein", json, Problem { code: "git_override",
+            message: "Unset Git directory, worktree or index overrides before using Vein" }))?
+    }
+    let known = command_guide().any { item => item.name == first }
+    let implicit = o.words.is_empty() || (!known && o.words.len() == 1 && (std.sys.Fs.exists(o.target(first)) ?? false))
+    let plain = o.json || o.fast || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1)
+    let op = if implicit { if plain { "list" } else { "browse" } } else { first.clone() }
+    let operands = if implicit { o.words.clone() } else { o.words.slice(1, o.words.len()) }
+    if !implicit && !known { return write_reply(rejected("vein", json, usage("Unknown command or missing directory")))? }
+    if op != "browse" && op != "pick" {
+        let answer = command(o, op, operands, home) catch { err => rejected(op, o.json, err) }
+        return write_reply(answer)?
+    }
+    validate_args(o, op, operands) catch { err => return write_reply(rejected(op, json, err))? }
+    let picking = op == "pick"
+    let query = if picking { std.text.join(operands, " ") } else { "" }
+    let root_args: Vec<str> = if picking { [] } else { move operands }
+    let root = o.root(home, root_args) catch { err => return write_reply(rejected(op, json, err))? }
+    if !(std.sys.Fs.exists(root) ?? false) {
+        return write_reply(rejected(op, json, Problem { code: "not_found", message: "No such directory", path: root.clone() }))?
+    }
+    let result = inventory(root, true)
+    if picking && (o.json || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) || result.trees.is_empty()) {
+        let answer = try {
+            let row = unique_pick(result, home, query)?
+            pick_reply(row, json)?
+        } catch { err => rejected(op, json, err) }
+        return write_reply(answer)?
+    }
+    let b = Browser { root: move root, home: move home, failures: result.failures.len(), trees: move result.trees }
+    if picking { b.query = move query; b.mode = .Pick }
+    let explicit_root = if o.repo.is_some() || !root_args.is_empty() { std.sys.Fs.resolve(b.root) ?? "" } else { "" }
+    focus_startup(mut b, explicit_root, std.sys.Fs.resolve(".") ?? "")
+    if picking {
+        if choose(mut b) != 0 { std.sys.Stdio.eprintln("vein: Cannot open picker terminal"); return 1 }
+        if !b.accepted { return 1 }
+        let answer = pick_reply(b.trees[b.visible[b.cursor]], false) catch { err => rejected(op, false, err) }
+        return write_reply(answer)?
+    }
+    if browse(mut b) != 0 { return 1 }
+    if b.launch.is_empty() { return 0 }
+    launch(b.trees[b.visible[b.cursor]].path, b.launch)?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { PickerFd, std.tasks.PoolTasks, terminal.TermWakeSys, std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        run()?
+    }
+}

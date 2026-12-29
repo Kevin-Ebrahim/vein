@@ -1,0 +1,115 @@
+namespace vein
+
+struct Choice {
+    label: str,
+    key: str = "",
+    code: u32 = 0,
+}
+
+struct Picker {
+    items: Vec<Choice> = [],
+    matches: Vec<u64> = [],
+    query: str = "",
+    cursor: u64 = 0,
+}
+
+fn branch_picker(move names: Vec<str>) -> Picker {
+    let p = Picker {}
+    for name in move names { p.items.push(Choice { label: move name }) }
+    narrow(mut p)
+    p
+}
+
+fn action_picker(selected: bool) -> Picker {
+    let p = Picker {}
+    if selected {
+        p.items.push(Choice { code: terminal.KEY_ENTER, key: "Enter", label: "Open in Neovim" })
+        p.items.push(Choice { code: 't', key: "t", label: "Open a shell" })
+        p.items.push(Choice { code: ' ', key: "Space", label: "Inspect worktree details" })
+        p.items.push(Choice { code: 'o', key: "o", label: "Find overlapping changes" })
+        p.items.push(Choice { code: 'O', key: "O", label: "Check overlap across all project pairs" })
+    }
+    p.items.push(Choice { code: '/', key: "/", label: "Find project, branch, path, @owner" })
+    if selected {
+        p.items.push(Choice { code: 'n', key: "n", label: "Create a new branch and worktree" })
+        p.items.push(Choice { code: 'b', key: "b", label: "Add an existing branch" })
+        p.items.push(Choice { code: 's', key: "s", label: "Measure disk usage" })
+        p.items.push(Choice { code: 'c', key: "c", label: "Review linked checkouts for cleanup" })
+        p.items.push(Choice { code: 'd', key: "d", label: "Remove checkout and keep branch" })
+        p.items.push(Choice { code: terminal.KEY_LEFT, key: "←", label: "Previous project" })
+        p.items.push(Choice { code: terminal.KEY_RIGHT, key: "→", label: "Next project" })
+        p.items.push(Choice { code: 'g', key: "g", label: "First worktree" })
+        p.items.push(Choice { code: 'G', key: "G", label: "Last worktree" })
+    }
+    p.items.push(Choice { code: 'r', key: "r", label: "Refresh worktrees" })
+    p.items.push(Choice { code: 'q', key: "q", label: "Quit Vein" })
+    narrow(mut p)
+    p
+}
+
+fn narrow(mut picker: Picker) {
+    let terms = std.text.lower(picker.query).split(" ")
+    picker.matches.clear()
+    picker.cursor = 0
+    for i in 0..picker.items.len() {
+        let item = picker.items[i]
+        if !item.key.is_empty() && item.key == picker.query {
+            picker.matches = [i]
+            return
+        }
+        let alias = if item.code == terminal.KEY_ENTER { "nvim editor" } else { "" }
+        if matches_all(terms, "${item.label} $alias") { picker.matches.push(i) }
+    }
+}
+
+fn pick_key(mut picker: Picker, code: u32) {
+    if edit_text(mut picker.query, code) { narrow(mut picker) }
+    else { navigate(mut picker.cursor, picker.matches.len(), code) }
+}
+
+fn draw_picker(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
+    let picker = b.picker
+    let commands = b.mode is .Help
+    let title = if commands { "Actions" } else { "Branches · ${b.trees[b.visible[b.cursor]].name()}" }
+    let count = picker.matches.len()
+    let room = room_for(v.height().to_u64(), if compact { 4 } else { 8 })
+    let start = window_start(picker.cursor, count, room)
+    let end = std.num.min(count, start + room)
+    v.col(page_box(compact)) { mut v =>
+        heading(mut v, p, title, count, picker.cursor)
+        if !compact { v.spacer(.Fill, .Fixed(1)) }
+        v.text_untrusted(if picker.query.is_empty() { " / Type to filter" } else { " / ${picker.query}▏" }, .{ width: .Fill, foreground: p.accent, cut: .Left })
+        if !compact { v.spacer(.Fill, .Fixed(1)) }
+        v.col(.{ width: .Fill, height: .Fill, clip: true }) { mut v =>
+            if count == 0 {
+                v.text(if commands { " No matching actions" } else { " No matching branches" }, .{ foreground: p.muted })
+            }
+            for i in start..end {
+                let item = picker.items[picker.matches[i]]
+                let selected = i == picker.cursor
+                let bg = if selected { p.focus } else { ui.tokens.PackedColor.default() }
+                v.row(.{ width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
+                    cursor_mark(mut v, p, selected)
+                    if commands { v.text(item.key, .{ width: .Fixed(7), foreground: p.accent, bold: true }) }
+                    v.text_untrusted(item.label, .{ width: .Fill, cut: .Middle, bold: selected })
+                }
+            }
+        }
+        let context = ""
+        if !b.note.is_empty() { context = b.note.clone() }
+        else if commands && !b.visible.is_empty() {
+            let t = b.trees[b.visible[b.cursor]]
+            context = "${t.name()} / ${t.label()}"
+        } else if !commands && count > 0 {
+            let t = b.trees[b.visible[b.cursor]]
+            let item = picker.items[picker.matches[picker.cursor]]
+            context = short_path(b.home, destination(b.home, t.name(), item.label))
+        }
+        v.text_untrusted(" $context", .{ width: .Fill, foreground: if b.note.is_empty() { p.muted } else { p.warning }, cut: .Middle })
+        v.row(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
+            hint(mut v, p, "↑↓", "choose")
+            hint(mut v, p, "Enter", if commands { "run" } else { "add" })
+            hint(mut v, p, "Esc", "cancel")
+        }
+    }
+}

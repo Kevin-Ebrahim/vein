@@ -1,0 +1,45 @@
+namespace vein
+
+fn matches_all(terms: Vec<str>, text: str) -> bool {
+    let lower = std.text.lower(text)
+    for term in terms {
+        if !term.is_empty() && !lower.contains(term) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+enum SearchScope { Browse, Linked, Resolve }
+
+// Type-ahead can preview partial task labels. A script resuming @job-1
+// must never be redirected to @job-10 after its original claim is released.
+fn matching_rows(trees: Vec<Tree>, home: str, query: str, scope: SearchScope) -> Vec<u64> {
+    let terms: Vec<str> = []
+    let owner = ""
+    for term in query.split(" ") {
+        if term.is_empty() { continue }
+        if scope is .Resolve && term.starts_with("@") {
+            if term.len() == 1 || (!owner.is_empty() && owner != term[1..]) { return [] }
+            owner = term[1..].clone()
+        } else { terms.push(std.text.lower(term)) }
+    }
+    let indices: Vec<u64> = []
+    for i in 0..trees.len() {
+        let t = trees[i]
+        if scope is .Linked && t.primary() { continue }
+        if !owner.is_empty() && owner != t.owner() { continue }
+        if !terms.is_empty() {
+            let label = t.owner()
+            let tag = if label.is_empty() { "" } else { "@$label" }
+            if !matches_all(terms, "${t.name()} ${t.label()} ${t.path} ${short_path(home, t.path)} $tag") { continue }
+        }
+        indices.push(i)
+    }
+    indices
+}
+
+fn short_path(home: str, path: str) -> str {
+    if home.starts_with("/") && path.starts_with("$home/") { return "~${path[home.len()..]}" }
+    if path == home && !home.is_empty() { return "~" }
+    path.clone()
+}

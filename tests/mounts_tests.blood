@@ -1,0 +1,23 @@
+namespace vein
+
+test "mounts at or under a checkout block removal, including same-device bind mounts" {
+    let parent = "1 0 8:1 / /work rw - ext4 /dev/example rw\n"
+    let sibling = "2 1 8:1 /work/tree /work/tree2 rw - ext4 /dev/example rw\n"
+    assert mount_in_checkout("/work/tree", "$parent$sibling") == .Some(false)
+    for point in ["/work/tree", "/work/tree/src", "/work/tree/src/file"] {
+        let table = "${parent}2 1 8:1 /other $point rw shared:8 - ext4 /dev/example rw\n"
+        assert mount_in_checkout("/work/tree", table) == .Some(true)
+    }
+}
+
+test "mount paths use Linux escapes and preserve literal backslash sequences" {
+    let table = "2 1 8:1 / /work/a\\040b\\011c\\012d\\134040/src rw - ext4 /dev/example rw\n"
+    assert mount_in_checkout("/work/a b\tc\nd\\040", table) == .Some(true)
+    assert mount_in_checkout("/work/a b\tc\nd ", table) == .Some(false)
+}
+
+test "missing or incomplete mount records cannot establish removal safety" {
+    for table in ["", "1 2 8:1 /\n", "1 2 8:1 / /work rw", "1 2 8:1 / relative rw\n"] {
+        assert mount_in_checkout("/work/tree", table).is_none()
+    }
+}

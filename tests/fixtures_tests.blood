@@ -1,0 +1,32 @@
+namespace vein
+
+fn init_repo(repo: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir(repo)?
+    assert ok(git(repo, ["init", "-b", "main"])?)
+    std.sys.write_text(std.path.join(repo, ".gitignore"), ".env\n")?
+    assert ok(git(repo, ["add", ".gitignore"])?)
+    assert ok(git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "-m", "initial"])?)
+}
+
+fn advance(repo: str, message: str = "unrelated") needs { std.sys.Process } fails { std.sys.IoError } {
+    assert ok(git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "--allow-empty", "-m", message.clone()])?)
+}
+
+fn press(mut b: Browser, code: u32) needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
+    let _ = handle(mut b, .Key { code: code, kind: terminal.KEY_PRESS, mods: 0 })
+    if read_request(b) is .Some(job) {
+        let _ = apply_update(mut b, run_read(job))
+    }
+}
+
+fn scan(root: str) -> Vec<Tree> needs { std.sys.Process, std.sys.Fs } {
+    inventory(root).trees
+}
+
+fn create_tree(t: Tree, branch: str, path: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let req = Request { branch: branch.clone(), path: path.clone() }
+    let _ = provision(t, req) catch { err => return err.message.clone() }
+    ""
+}

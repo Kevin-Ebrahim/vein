@@ -1,23 +1,5 @@
 namespace vein
 
-fn init_repo(repo: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    std.sys.Fs.create_dir(repo)?
-    assert ok(git(repo, ["init", "-b", "main"])?)
-    std.sys.write_text(std.path.join(repo, ".gitignore"), ".env\n")?
-    assert ok(git(repo, ["add", ".gitignore"])?)
-    assert ok(git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-        "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "-m", "initial"])?)
-}
-
-fn advance(repo: str) needs { std.sys.Process } fails { std.sys.IoError } {
-    assert ok(git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-        "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "--allow-empty", "-m", "unrelated"])?)
-}
-
-fn press(mut b: Browser, code: u32) needs { std.sys.Process, std.sys.Fs } {
-    let _ = handle(mut b, .Key { code: code, kind: terminal.KEY_PRESS, mods: 0 })
-}
-
 test "advancing the primary checkout makes an untouched branch behind" {
     provide { std.sys.Host } {
         assert !redirected_git()
@@ -34,7 +16,7 @@ test "advancing the primary checkout makes an untouched branch behind" {
 }
 
 test "create and remove a linked checkout without losing local files or the branch" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert !redirected_git()
         let temp = std.r#test.TempDir.with_prefix("vein")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -47,15 +29,16 @@ test "create and remove a linked checkout without losing local files or the bran
         let trees = scan(repo)
         assert trees.len() == 2
         assert trees[1].branch == "feat/nav" && trees[1].path == path
+        let receipt = plan_removal(trees[1])?
         let local = std.path.join(path, ".env")
         std.sys.write_text(local, "sample")?
-        assert !remove_tree(trees[1]).is_empty()
+        assert (try remove_checked(trees[1], receipt)).is_err()
         assert std.sys.Fs.exists(local)?
         std.sys.Fs.remove(local)?
         assert ok(git(repo, ["worktree", "lock", path.clone()])?)
-        assert !remove_tree(trees[1]).is_empty()
+        assert (try remove_checked(trees[1], receipt)).is_err()
         assert ok(git(repo, ["worktree", "unlock", path.clone()])?)
-        assert remove_tree(trees[1]).is_empty()
+        remove_checked(trees[1], receipt)?
         assert !std.sys.Fs.exists(path)?
         assert ok(git(repo, ["show-ref", "--verify", "refs/heads/feat/nav"])?)
         advance(repo)?
@@ -90,7 +73,7 @@ test "filter by branch and show an empty result in a small terminal" {
 }
 
 test "details compare the selected branch and explain ignored files without losing the filter" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert !redirected_git()
         let temp = std.r#test.TempDir.with_prefix("vein")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -120,4 +103,8 @@ test "details compare the selected branch and explain ignored files without losi
         app.draw { mut v => draw(b, mut v) }
         assert app.contains("1 changed · behind")
     }
+}
+
+test "worktree names use the local layout" {
+    assert destination("/home/dev", "sample", "fix/42/sidebar") == "/home/dev/Dev/worktrees/sample/fix-42-sidebar"
 }

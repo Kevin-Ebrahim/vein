@@ -1,0 +1,62 @@
+namespace vein
+
+@derive(Copy)
+enum StatusPurpose { Inventory, Inspect, Overlap }
+
+// Pin the checkout, disable stale filesystem hints and preserve literal names
+// in every view. Only the depth of untracked paths and ignored entries differ.
+fn status_args(path: str, purpose: StatusPurpose) -> Vec<str> {
+    let args: Vec<str> = ["--literal-pathspecs", "--git-dir=$path/.git", "--work-tree=$path",
+        "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+        "-c", "core.ignoreCase=false", "-c", "core.trustctime=true", "-c", "core.checkStat=default",
+        "status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=none"]
+    if purpose is .Inspect { args.push("--ignored") }
+    args.push(if purpose is .Overlap { "--untracked-files=all" } else { "--untracked-files=normal" })
+    args
+}
+
+fn status_probe(path: str) -> std.sys.Command {
+    probe(path, status_args(path, .Inventory))
+}
+
+fn change_count(out: std.sys.BytesOutput) -> Option<u64> {
+    if out.status != .Code(0) || out.truncated || out.timed_out { return .None }
+    count_changes(out.stdout.view_of())
+}
+
+fn count_changes(bytes: [u8]) -> Option<u64> {
+    if !bytes.is_empty() && bytes[bytes.len() - 1] != 0 { return .None }
+    let count = 0u64
+    for b in bytes { if b == 0 { count += 1 } }
+    .Some(count)
+}
+
+@derive(std.Json)
+struct FileChange {
+    xy: str,
+    path: str,
+}
+
+@derive(std.Json)
+struct LocalFiles {
+    changed: Vec<FileChange> = [],
+    ignored: Vec<str> = [],
+}
+
+// Never trim names or split paths on whitespace. Without rename detection each
+// porcelain record carries exactly one path, including for newlines and tabs.
+fn local_files(path: str) -> Option<LocalFiles> needs { std.sys.Process } {
+    let data = probe_text(path, status_args(path, .Inspect))?
+    if !data.is_empty() && !data.ends_with("\0") { return .None }
+    let files = LocalFiles {}
+    for entry in data.split("\0") {
+        if entry.is_empty() { continue }
+        if entry.len() <= 3 || entry.byte(2) != 32 { return .None }
+        if entry.starts_with("!! ") {
+            files.ignored.push(entry[3..].clone())
+        } else {
+            files.changed.push(FileChange { xy: entry[..2].clone(), path: entry[3..].clone() })
+        }
+    }
+    .Some(move files)
+}

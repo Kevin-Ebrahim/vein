@@ -1,0 +1,97 @@
+namespace vein
+
+struct ScanRequest {
+    generation: u64,
+    rows: Vec<Tree>,
+    review: Vec<u64> = [],
+}
+
+fn enqueue_scan(mut b: Browser, requests: std.sync.Channel<ScanRequest>) {
+    b.pending = Set.new()
+    b.scan_errors = 0
+    let request = ScanRequest { generation: b.generation, rows: b.trees.clone() }
+    if b.review.active {
+        request.review = b.visible.clone()
+        for i in b.visible { let _ = b.pending.insert(i) }
+    } else {
+        for i in 0..b.trees.len() {
+            if b.trees[i].location is .Present { let _ = b.pending.insert(i) }
+        }
+    }
+    replace_request(requests, move request)
+}
+
+// The UI is the sole producer. Superseding requests cancel and join the
+// previous job before its replacement starts, without blocking the UI.
+fn replace_request<T: std.Portable>(requests: std.sync.Channel<T>, move value: T) {
+    let _ = requests.try_recv()
+    let _ = requests.try_send(move value)
+}
+
+fn watch_latest<T: std.Portable + std.Shareable>(requests: std.sync.Channel<T>, run: T -> () from {}) needs { std.tasks.Tasks } {
+    let current: Option<T> = try requests.recv()
+    while current is .Some(request) {
+        let next: Option<T> = .None
+        scope {
+            let worker = fork { run(request) }
+            next = try requests.recv()
+            std.tasks.Task.cancel(move worker)
+        }
+        current = move next
+    }
+}
+
+fn refresh_rows(request: ScanRequest, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+    if !request.review.is_empty() {
+        std.tasks.for_n_unordered(request.review.len(), 4) { i =>
+            let index = request.review[i]
+            let row = review_row(request.rows[index])
+            let _ = inbox.send(.Reviewed { generation: request.generation, index, row: move row })
+            let _ = waker.wake()
+        }
+        return
+    }
+    std.tasks.for_n_unordered(request.rows.len(), 4) { i =>
+        let t = request.rows[i]
+        if !(t.location is .Present) { return }
+        let primary = i
+        while primary > 0 && request.rows[primary-1].repo == t.repo { primary -= 1 }
+        let changes: Option<u64> = .None
+        let behind: Option<bool> = .None
+        if read_output(status_probe(t.path)) is .Some(output) {
+            changes = change_count(output)
+        }
+        let incomplete = changes.is_none()
+        match ancestry(t, request.rows[primary]) {
+            .Inapplicable => {},
+            .Equal => behind = .Some(false),
+            .Probe(check) => {
+                if read_output(check) is .Some(output) { behind = ancestry_result(output) }
+                if behind.is_none() { incomplete = true }
+            },
+        }
+        let _ = inbox.send(.Checked { generation: request.generation, index: i, changes, behind, incomplete })
+        let _ = waker.wake()
+    }
+}
+
+fn apply_update(mut b: Browser, move msg: Msg) -> tui.Action {
+    match move msg {
+        .Read { id, result } => apply_read(mut b, id, move result),
+        .Reviewed { generation, index, row } => {
+            if generation != b.generation || !b.review.active || !b.pending.remove(index) { return .None }
+            if !row.unavailable.is_empty() && b.trees[index].location is .Present { b.scan_errors += 1 }
+            if row.candidate() { b.review.candidates += 1 }
+            b.review.rows.insert(index, move row)
+            .Redraw
+        },
+        .Checked { generation, index, changes, behind, incomplete } => {
+            // A refresh, mutation or inspection may supersede a pending status check.
+            if generation != b.generation || !b.pending.remove(index) { return .None }
+            if incomplete { b.scan_errors += 1 }
+            b.trees[index].changes = changes
+            b.trees[index].behind = behind
+            .Redraw
+        },
+    }
+}

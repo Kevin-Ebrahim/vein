@@ -1,0 +1,52 @@
+namespace vein
+
+@derive(std.Json)
+struct Review {
+    worktrees: Vec<ReviewRow>,
+    failures: Vec<str>,
+}
+
+priv fn review_text(data: Review) -> str {
+    if data.worktrees.is_empty() {
+        return if data.failures.is_empty() { "No linked checkouts found\n" } else { "No linked checkouts reviewed\n" }
+    }
+    let candidates = 0u64
+    let text = ""
+    for row in data.worktrees {
+        let t = row.checkout
+        let repo = std.path.file_name(t.repo) ?? t.repo.clone()
+        let branch = if t.detached { "detached" } else { t.branch.clone() }
+        let reason = "No blockers found"
+        if row.removal_blocker is .Some(issue) { reason = issue.message.clone() }
+        if row.candidate() { candidates += 1 }
+        let ahead = ""
+        if row.primary is .Some(p) && p.distance is .Some(d) { ahead = "  ${d.ahead} ahead of ${p.name}" }
+        text.push(display("$repo  $branch  $reason$ahead  ${t.path}"))
+        text.push("\n")
+    }
+    let noun = if candidates == 1 { "candidate" } else { "candidates" }
+    "${data.worktrees.len()} linked · $candidates $noun · Check open workspaces before removal. Branches stay.\n$text"
+}
+
+fn review_command(o: Options, root: str) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process } fails { Problem } {
+    if !(std.sys.Fs.exists(root) ?? false) { fail Problem { code: "not_found", message: "No such directory", path: root.clone() } }
+    let result = inventory(root, true)
+    let linked: Vec<Tree> = []
+    for t in move result.trees {
+        if !t.primary() { linked.push(move t) }
+    }
+    let rows = std.tasks.for_n_bounded(linked.len(), 4) { i => review_row(linked[i]) }
+    let data = Review { worktrees: move rows, failures: move result.failures }
+    for row in data.worktrees {
+        if !row.unavailable.is_empty() && !data.failures.contains(row.checkout.path) {
+            data.failures.push(row.checkout.path.clone())
+        }
+    }
+    let error: Option<Problem> = .None
+    if !data.failures.is_empty() {
+        error = .Some(Problem { code: "partial", message: "Review incomplete for ${data.failures.len()} path(s)",
+            hint: "Check repository access and Git status before removal.", path: data.failures[0].clone() })
+    }
+    let text = if o.json { "" } else { review_text(data) }
+    response("review", o.json, move data, text, error)
+}

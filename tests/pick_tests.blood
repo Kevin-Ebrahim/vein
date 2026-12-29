@@ -1,0 +1,75 @@
+namespace vein
+
+test "pick searches across projects and refuses partial, ambiguous and empty results" {
+    let args = cli.parse<Options>(["pick", "billing", "retry", "--json"])?
+    validate_args(args, "pick", args.words.slice(1, args.words.len()))?
+    let scan = Scan { trees: [
+        Tree { repo: "/dev/billing", path: "/dev/one", branch: "fix/retry", lock: .Some("vein:job-1") },
+        Tree { repo: "/dev/stock", path: "/dev/two", branch: "fix/retry", lock: .Some("vein:job-10") },
+    ] }
+    assert (try unique_pick(scan, "/dev", "retry")) is .Err(e) && e.code == "ambiguous"
+    assert unique_pick(scan, "/dev", "billing retry")?.path == "/dev/one"
+    assert unique_pick(scan, "/dev", "retry @job-1")?.path == "/dev/one"
+    assert (try unique_pick(scan, "/dev", "@JOB-1")).is_err()
+    scan.trees[0].lock = .None
+    assert (try unique_pick(scan, "/dev", "@job-1")) is .Err(e) && e.code == "not_found"
+    scan.failures = ["/dev/elsewhere"]
+    assert (try unique_pick(scan, "/dev", "billing")) is .Err(e) && e.code == "partial"
+}
+
+test "pick interprets action keys as text and accepts only an explicit selection" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let b = Browser { root: "/dev", mode: .Pick, trees: [
+            Tree { repo: "/dev/app", path: "/dev/app", branch: "main" },
+            Tree { repo: "/dev/app", path: "/dev/work", branch: "feat/task", lock: .Some("vein:job") },
+        ] }
+        filter(mut b, "")
+        for c in "ndytq".chars() { press(mut b, c) }
+        press(mut b, terminal.KEY_ENTER)
+        assert b.mode is .Pick && b.query == "ndytq" && !b.accepted && b.launch.is_empty()
+        let _ = handle(mut b, .Key { code: 'u', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        let _ = paste(mut b, .{ off: 0, len: 4 }, std.bytes.of_str("@job"))
+        assert b.selected_path() == "/dev/work"
+        let cancel = handle(mut b, .Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS })
+        assert cancel is .Quit && !b.accepted
+        let accept = handle(mut b, .Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS })
+        assert accept is .Quit && b.accepted && b.launch.is_empty()
+    }
+}
+
+test "pick rechecks identity and claims, preserves spaces and refuses unsafe line output" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-pick")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("project")?
+        let linked = temp.join("work tree")?
+        let special = temp.join("with\nnewline")?
+        init_repo(repo)?
+        let base = checkout(repo)?
+        assert create_tree(base, "topic", linked).is_empty()
+        let row = checkout(linked)?
+        assert pick_reply(row, false)?.out == "$linked\n"
+        let _ = set_claim(row, "agent", .Claim)?
+        assert (try pick_reply(row, false)) is .Err(e) && e.code == "changed_checkout"
+        let claimed = checkout(linked)?
+        advance(linked)?
+        assert (try pick_reply(claimed, false)) is .Err(e) && e.code == "changed_checkout"
+        assert ok(git(repo, ["worktree", "add", "-b", "special", special.clone()])?)
+        let unsafe = checkout(special)?
+        assert (try pick_reply(unsafe, false)) is .Err(e) && e.code == "usage"
+        let reply = std.json.decode<Envelope<CheckoutInfo>>(pick_reply(unsafe, true)?.out)?
+        assert reply.ok && reply.command == "pick" && reply.data.path == special
+    }
+}
+
+test "path commands keep terminal controls out of shell results" {
+    let hazard = "dir\u{202e}reverse\u{2028}next"
+    let row = Tree { repo: "/repo", path: "/$hazard" }
+    assert display(hazard) == "dir?reverse?next"
+    for op in ["pick", "path"] {
+        assert (try path_reply(op, row, false)) is .Err(e) && e.code == "usage"
+        let machine = std.json.decode<Envelope<CheckoutInfo>>(path_reply(op, row, true)?.out)?
+        assert machine.ok && machine.data.path == row.path
+    }
+}

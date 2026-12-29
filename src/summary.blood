@@ -1,0 +1,81 @@
+namespace vein
+
+struct DetailLine {
+    label: str,
+    value: str,
+    warning: bool = false,
+}
+
+struct Details {
+    lines: Vec<DetailLine> = [],
+    cursor: u64 = 0,
+}
+
+fn Details.add(mut d: Details, label: str, value: str, warning: bool = false) {
+    d.lines.push(DetailLine { label: label.clone(), value: value.clone(), warning })
+}
+
+fn format_size(bytes: Option<u64>) -> str {
+    let .Some(n) = bytes else { return "unavailable" }
+    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+    let value = n
+    let i = 0u64
+    let tenth = 0u64
+    while value >= 1024 && i+1 < units.len() {
+        tenth = (value % 1024) * 10 / 1024
+        value = value / 1024
+        i += 1
+    }
+    let fraction = if tenth > 0 && value < 100 { ".$tenth" } else { "" }
+    "$value$fraction ${units[i]}"
+}
+
+fn comparison_text(c: Comparison, upstream: bool) -> str {
+    if c.gone { return "${c.name} · gone" }
+    let .Some(d) = c.distance else { return "${c.name} · unavailable" }
+    if !upstream { return "${c.name} · ${d.ahead} ahead · ${d.behind} behind" }
+    let parts: Vec<str> = []
+    if d.ahead > 0 { parts.push("ahead ${d.ahead}") }
+    if d.behind > 0 { parts.push("behind ${d.behind}") }
+    if parts.is_empty() { parts.push("up to date") }
+    "${c.name} · ${std.text.join(parts, ", ")}"
+}
+
+fn detail_lines(t: Tree, data: Inspection) -> Details {
+    let d = Details {}
+    if (try t.require_present()) is .Err(issue) { d.add("Checkout", issue.message, true); return d }
+    if data.commit is .Some(c) {
+        d.add("Commit", "${short_head(t)} · ${c.date} · ${c.subject}")
+    } else { d.add("Commit", if t.unborn() { "No commits yet" } else { "unavailable" }) }
+    if data.primary is .Some(p) { d.add("Primary", comparison_text(p, false)) }
+    else { d.add("Primary", if t.primary() { "This checkout" } else { "unavailable" }) }
+    if data.upstream is .Some(u) { d.add("Upstream", comparison_text(u, true), u.gone) }
+    else if data.unavailable.contains("upstream") { d.add("Upstream", "unavailable", true) }
+    else { d.add("Upstream", if t.branch.is_empty() { "Detached HEAD" } else { "Not configured" }) }
+    d.add("Disk", format_size(data.disk_bytes))
+    if data.removal_blocker is .Some(err) { d.add("Removal", err.message, true) }
+    else { d.add("Removal", "No blockers found") }
+    for path in data.checkout.reserved { d.add("Reserved", path) }
+    d.add("Changes", t.status())
+    if data.files is .Some(files) {
+        for entry in files.changed { d.add("", "${entry.xy} ${entry.path}") }
+        if !files.ignored.is_empty() {
+            d.add("Ignored", "${files.ignored.len()} protected", true)
+            for path in files.ignored { d.add("", path) }
+        }
+    }
+    d
+}
+
+fn short_head(t: Tree) -> str {
+    if t.head.len() < 8 || t.unborn() { return "—" }
+    t.head[..t.head.floor_char_boundary(8)].clone()
+}
+
+fn OverlapHit.side(hit: OverlapHit, local: bool) -> str {
+    let branch = if local { hit.local_branch } else { hit.peer_branch }
+    let path = if local { hit.local_checkout } else { hit.peer_path }
+    let name = if branch.is_empty() { path } else { branch }
+    let owner = if local { hit.local_owner } else { hit.peer_owner }
+    if owner.is_empty() { name.clone() } else { "$name @$owner" }
+}
