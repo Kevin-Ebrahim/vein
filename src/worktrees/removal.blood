@@ -92,6 +92,35 @@ priv fn check_activity(path: str) needs { std.sys.Fs } fails { Problem } {
     }
 }
 
+// A linked checkout owns private refs and a HEAD reflog. A detached
+// scratch commit can outlive switching back to a clean branch only there.
+priv fn check_history(t: Tree) needs { std.sys.Process } fails { Problem } {
+    let .Some(refs) = probe_text(t.path, ["for-each-ref", "--count=1", "--format=%(refname)",
+        "refs/worktree/", "refs/bisect/", "refs/rewritten/"]) else { fail unchecked(t.path) }
+    if !refs.is_empty() {
+        fail Problem { code: "private_refs", message: "Checkout has private Git refs", path: t.path.clone(),
+            hint: "Review refs/worktree, refs/rewritten and refs/bisect. Preserve important work on a shared branch." }
+    }
+    let .Some(log) = probe_text(t.path, ["reflog", "show", "--no-notes", "--no-show-signature",
+        "--format=%H", "HEAD", "--"]) else { fail unchecked(t.path) }
+    let seen: Set<str> = Set.new()
+    let args: Vec<str> = ["--no-lazy-fetch", "--no-replace-objects", "rev-list", "--single-worktree", "--max-count=1"]
+    for id in log.lines() {
+        if id == t.head || !seen.insert(id.clone()) { continue }
+        if id.len() != t.head.len() || id.starts_with("-") { fail unchecked(t.path) }
+        args.push(id.clone())
+    }
+    if seen.is_empty() { return }
+    // Use the primary's view so the disappearing worktree's own reflog
+    // cannot count as protection. Branch reflogs still cover ordinary amends.
+    for word in ["--not", "--all", "--reflog", "--"] { args.push(word.clone()) }
+    let .Some(unique) = probe_text(t.repo, args) else { fail unchecked(t.path) }
+    if !unique.is_empty() {
+        fail Problem { code: "private_history", message: "A commit depends on this checkout’s reflog",
+            path: t.path.clone(), hint: "Review git reflog HEAD and preserve ${unique.trim()} on a branch before removal." }
+    }
+}
+
 // Inspection verifies the link before reading local paths. A removal preview
 // or confirmation always resolves it again from the current registration.
 fn check_removal(t: Tree, ignored: bool, verified: Option<std.sys.Stat> = .None) -> std.sys.Stat needs { std.sys.Process, std.sys.Fs } fails { Problem } {
@@ -100,6 +129,7 @@ fn check_removal(t: Tree, ignored: bool, verified: Option<std.sys.Stat> = .None)
     let link = verified ?? linked_metadata(t)?
     check_mounts(t.path)?
     check_index(t)?
+    check_history(t)?
     check_activity(t.path)?
     link
 }

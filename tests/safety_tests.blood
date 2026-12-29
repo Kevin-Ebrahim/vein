@@ -108,3 +108,31 @@ test "only clean attached linked checkouts can enter confirmation" {
     t.branch = ""
     assert !removal_block(t).is_empty()
 }
+
+test "removal protects detached commits held only by a linked HEAD reflog" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-reflog")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        let path = temp.join("topic")?
+        init_repo(repo)?
+        assert create_tree(checkout(repo)?, "topic", path).is_empty()
+        advance(path, "first")?
+        assert ok(git(path, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "--amend", "--allow-empty", "-m", "second"])?)
+        let t = checkout(path)?
+        let prior = plan_removal(t)?
+        assert ok(git(path, ["switch", "--detach"])?)
+        advance(path, "scratch")?
+        let scratch = checkout(path)?.head.clone()
+        assert ok(git(path, ["switch", "topic"])?)
+        assert (try plan_removal(t)) is .Err(e) && e.code == "private_history"
+        assert (try remove_checked(t, prior)) is .Err(e) && e.code == "private_history"
+        assert ok(git(repo, ["branch", "preserved", scratch.clone()])?)
+        let receipt = plan_removal(t)?
+        assert ok(git(path, ["update-ref", "refs/worktree/keep", scratch.clone()])?)
+        assert (try remove_checked(t, receipt)) is .Err(e) && e.code == "private_refs"
+        assert ok(git(path, ["show-ref", "--verify", "refs/worktree/keep"])?)
+    }
+}
