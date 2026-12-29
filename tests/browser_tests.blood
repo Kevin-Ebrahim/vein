@@ -1,0 +1,75 @@
+namespace vein
+
+test "compact inventory keeps similar branches distinct and search restores the selection" {
+    provide { std.sys.Host } {
+        let b = Browser { root: "/dev", failures: 1, trees: [
+            Tree { repo: "/dev/one", path: "/dev/one", branch: "main" },
+            Tree { repo: "/dev/one", path: "/a", branch: "fix/similar-feature-name-298", changes: .Some(0) },
+            Tree { repo: "/dev/one", path: "/b", branch: "fix/similar-feature-name-299", changes: .Some(3), lock: .Some("vein:issue-31") },
+            Tree { repo: "/dev/two", path: "/dev/two", branch: "main" },
+        ] }
+        filter(mut b, "/a")
+        let app = tui.TestApp.new_mono<Msg>(44, 10)
+        app.draw { mut v => draw(b, mut v) }
+        assert app.contains("-298") && app.contains("-299") && app.contains("@issue-31")
+        assert app.contains("? actions") && app.contains("Enter open") && app.contains("partial (1)")
+        for key in "/@ISSUE one".chars() { press(mut b, key) }
+        assert b.visible.len() == 1 && b.selected_path() == "/b"
+        press(mut b, terminal.KEY_DOWN)
+        assert b.query == "@ISSUE one"
+        press(mut b, terminal.KEY_ESCAPE)
+        assert b.selected_path() == "/a"
+        press(mut b, terminal.KEY_RIGHT)
+        assert b.selected_path() == "/dev/two"
+    }
+}
+
+test "a filtered action still requires explicit confirmation to remove a checkout" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-browser")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        let path = temp.join("topic")?
+        assert create_tree(scan(repo)[0], "feat/read", path).is_empty()
+        let b = Browser { root: repo.clone(), home: temp.path().clone(), trees: scan(repo) }
+        filter(mut b, path)
+        for key in "?remove".chars() { press(mut b, key) }
+        press(mut b, terminal.KEY_ENTER)
+        let app = tui.TestApp.new<Msg>(44, 10)
+        app.draw { mut v => draw(b, mut v) }
+        assert app.contains("Remove repo / feat/read?") && app.contains("~/topic")
+        assert app.contains("Esc cancel") && app.contains("branch kept")
+        press(mut b, terminal.KEY_ENTER)
+        assert b.mode is .Browse && std.sys.Fs.exists(path)?
+        press(mut b, 'd')
+        let _ = handle(mut b, .Key { code: 'y', kind: terminal.KEY_REPEAT, mods: 0 })
+        assert b.mode is .Browse && std.sys.Fs.exists(path)?
+    }
+}
+
+test "overlap can jump from a filtered branch to a hidden peer" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-browser")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        let path = temp.join("topic")?
+        assert create_tree(scan(repo)[0], "feat/read", path).is_empty()
+        assert set_claim(read_trees(repo)[1], "issue-31", .Claim)?
+        for dir in [repo.clone(), path.clone()] {
+            std.sys.write_text(std.path.join(dir, "shared.txt"), "changed")?
+        }
+        let b = Browser { root: repo.clone(), trees: scan(repo), query: "main" }
+        filter(mut b, repo)
+        press(mut b, 'o')
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw(b, mut v) }
+        assert app.contains("shared.txt") && app.contains("feat/read @issue-31")
+        assert app.contains("1 checked") && app.contains("0 skipped")
+        press(mut b, terminal.KEY_ENTER)
+        assert b.mode is .Browse && b.query.is_empty() && b.selected_path() == path
+    }
+}

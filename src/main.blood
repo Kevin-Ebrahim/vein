@@ -38,15 +38,15 @@ fn run() -> u8 needs { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, termin
         std.sys.Stdio.eprintln("Unset Git directory, worktree or index overrides before using Vein")
         return 1
     }
-    let trees = scan(root)
+    let result = inventory(root)
     if list || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
-        for t in trees {
+        for t in result.trees {
             std.sys.Stdio.write_out(display("${t.name()}  ${t.label()}  ${t.summary()}  ${t.path}"))?
             std.sys.Stdio.write_out("\n")?
         }
         return 0
     }
-    let b = Browser { root: move root, home: move home, trees: move trees }
+    let b = Browser { root: move root, home: move home, failures: result.failures.len(), trees: move result.trees }
     filter(mut b, "")
     if browse(mut b) != 0 { return 1 }
     if b.launch.is_empty() { return 0 }
