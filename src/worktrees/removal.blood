@@ -2,7 +2,11 @@ namespace vein
 
 fn removable(t: Tree) fails { Problem } {
     if t.primary() { fail Problem { code: "primary", message: "Cannot remove the primary checkout" } }
-    if t.locked() { fail held(t) }
+    if t.locked() {
+        let issue = held(t)
+        if !t.owner().is_empty() { issue.hint = "Ask the owner to run vein release PATH --owner ${t.owner()} before previewing removal." }
+        fail issue
+    }
     if t.missing { fail Problem { code: "missing", message: "Worktree is missing", hint: "Check the mount or repair the registration." } }
     if t.branch.is_empty() { fail Problem { code: "detached", message: "Attach a branch before removing a detached checkout" } }
     if t.unborn() { fail Problem { code: "unborn", message: "Branch has no commit to keep", hint: "Commit before removing this checkout." } }
@@ -92,7 +96,7 @@ priv fn check_activity(path: str) needs { std.sys.Fs } fails { Problem } {
 // linked .git file's identity so recreating the same branch at the same path expires it.
 fn removal_receipt(t: Tree, ignored: bool) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem } {
     removable(t)?
-    if ignored { fail Problem { code: "ignored", message: "Ignored files present", hint: "Review the ignored paths in worktree details.", path: t.path.clone() } }
+    if ignored { fail Problem { code: "ignored", message: "Ignored files present", hint: "Run vein inspect PATH --json to review ignored paths before removal.", path: t.path.clone() } }
     let link = linked_metadata(t)?
     check_index(t)?
     check_activity(t.path)?
@@ -111,6 +115,8 @@ fn plan_removal(t: Tree) -> str needs { std.sys.Process, std.sys.Fs } fails { Pr
 fn remove_checked(t: Tree, receipt: str) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
     let guard = writer(t.repo)?
     defer std.sys.Fs.Lock.release(move guard)
+    let reservation = lock_directory(t.path)?
+    defer std.sys.Fs.close_quiet(move reservation)
     if plan_removal(t)? != receipt { fail checkout_changed(t.path) }
     let .Ok(out) = try git(t.repo, ["worktree", "remove", "--", t.path.clone()]) else { fail unchecked(t.path) }
     if !ok(out) { fail Problem { code: "remove_failed", message: "Git refused to remove the checkout", hint: "Check git status and git worktree list.", path: t.path.clone() } }

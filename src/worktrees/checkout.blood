@@ -119,3 +119,43 @@ fn linked_metadata(t: Tree) -> std.sys.Stat needs { std.sys.Fs, std.sys.Process 
     if (std.sys.Fs.resolve(back) ?? "") != marker { fail checkout_changed(t.path) }
     link
 }
+
+// Linux flock on the directory avoids temporary marker files. The destination's
+// parent serializes colliding repo names. The checkout itself protects setup
+// helpers that can outlive an interrupted parent process.
+fn lock_directory(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => fail Problem { code: "unavailable", message: "Cannot open worktree directory", path: path.clone() },
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let .Ok(stat) = try std.sys.Fs.stat_fd(fd) else { fail checkout_changed(path) }
+    if !(stat.kind is .Dir) { fail checkout_changed(path) }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail Problem { code: "busy", message: "Worktree directory is busy",
+            path: path.clone(), hint: "Wait for the current setup or checkout operation and retry." },
+        _ => fail Problem { code: "lock_failed", message: "Cannot lock worktree directory", path: path.clone() },
+    }
+    fd
+}
+
+fn check_populated(t: Tree) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let admin = git_path(t.path, "--absolute-git-dir")?
+    if (std.sys.Fs.exists(std.path.join(admin, "index.lock")) ?? true) ||
+        !(std.sys.Fs.exists(std.path.join(admin, "index")) ?? false) {
+        fail Problem { code: "incomplete_checkout", message: "Checkout index is missing or locked", path: t.path.clone(),
+            hint: "Wait for Git to finish. If interrupted, review git status and the worktree index before resuming." }
+    }
+}
+
+fn registered_branch(trees: Vec<Tree>, branch: str) -> Option<Tree> fails { Problem } {
+    let found: Option<Tree> = .None
+    for row in trees {
+        if row.branch != branch { continue }
+        if found.is_some() {
+            fail Problem { code: "ambiguous", message: "Branch is checked out in multiple locations",
+                hint: "Use vein list --json to inspect each checkout by path." }
+        }
+        found = .Some(row.clone())
+    }
+    found
+}

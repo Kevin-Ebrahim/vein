@@ -29,7 +29,12 @@ fn Setup.issue(s: Setup, path: str) -> Option<Problem> {
 fn include_files(repo: str, path: str, preview: bool) -> Setup needs { std.sys.Process, std.sys.Fs } {
     let .Ok(configured) = try std.sys.Fs.exists(std.path.join(repo, ".worktreeinclude")) else { return .Failed }
     if !configured { return .NotConfigured }
-    let cmd = std.sys.command("env")
+    // Keep a kernel lock in the helper's process even if the Vein parent dies.
+    let cmd = std.sys.command("flock")
+    std.sys.arg(mut cmd, "--nonblock")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "$path/")
+    std.sys.arg(mut cmd, "env")
     std.sys.arg(mut cmd, "T3CODE_PROJECT_ROOT=$repo")
     std.sys.arg(mut cmd, "T3CODE_WORKTREE_PATH=$path")
     std.sys.arg(mut cmd, "t3-worktree-include")

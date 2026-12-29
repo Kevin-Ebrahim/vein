@@ -38,13 +38,17 @@ fn check_reuse(t: Tree, owner: str) needs { std.sys.Fs, std.sys.Process } fails 
         fail Problem { code: "primary", message: "Branch belongs to the primary checkout",
             path: t.path.clone(), hint: "Choose a new branch for isolated work." }
     }
+    if t.missing || !(std.sys.Fs.exists(t.path) ?? false) {
+        fail Problem { code: "missing", message: "Checkout is missing", path: t.path.clone(),
+            hint: "Check the mount or repair the registration." }
+    }
     if t.locked() && (owner.is_empty() || t.owner() != owner) { fail held(t) }
     if !t.locked() && !owner.is_empty() {
         fail Problem { code: "unclaimed", message: "Existing checkout has no owner",
             path: t.path.clone(), hint: "Review it first, then use vein claim PATH --owner ID to take responsibility." }
     }
-    if t.missing { fail Problem { code: "missing", message: "Checkout is missing", path: t.path.clone() } }
     let _ = linked_metadata(t)?
+    check_populated(t)?
 }
 
 priv fn resolve_commit(dir: str, rev: str) -> str needs { std.sys.Process } fails { Problem } {
@@ -61,6 +65,26 @@ priv fn already_exists(path: str) -> Problem {
         path: path.clone(), hint: "Check the existing checkout. Branch slashes become hyphens in directory names." }
 }
 
+// Git rejects both "feat" beside "feat/topic" and the reverse. Detect that
+// during the preview rather than discovering it after reserving a destination.
+priv fn branch_tip(repo: str, branch: str) -> Option<str> needs { std.sys.Process } fails { Problem } {
+    let prefix = branch.split("/")[0].clone()
+    let .Some(data) = probe_text(repo, ["for-each-ref", "--format=%(refname:lstrip=2)%00%(objectname)", "refs/heads/$prefix"]) else {
+        fail Problem { code: "git_failed", message: "Cannot read local branches" }
+    }
+    for line in data.lines() {
+        let fields = line.split("\0")
+        if fields.len() != 2 { fail Problem { code: "git_failed", message: "Cannot read branch reference" } }
+        let name = fields[0]
+        if name == branch { return .Some(fields[1].clone()) }
+        if name.starts_with("$branch/") || branch.starts_with("$name/") {
+            fail Problem { code: "branch_conflict", message: "Branch name conflicts with $name",
+                hint: "Choose a name that does not share a file and directory name with an existing branch." }
+        }
+    }
+    .None
+}
+
 fn plan_add(t: Tree, req: Request) -> Provision needs { std.sys.Fs, std.sys.Process } fails { Problem } {
     if !req.owner.is_empty() { check_owner(req.owner)? }
     let branch = req.branch
@@ -73,23 +97,17 @@ fn plan_add(t: Tree, req: Request) -> Provision needs { std.sys.Fs, std.sys.Proc
         fail checkout_changed(t.path)
     }
     let base = if req.base is .Some(rev) { resolve_commit(t.path, rev)? } else { t.head.clone() }
-    let .Ok(check) = try git(t.repo, ["show-ref", "--verify", "--quiet", "refs/heads/$branch"]) else {
-        fail Problem { code: "git_failed", message: "Cannot check local branches" }
-    }
-    if check.status != .Code(0) && check.status != .Code(1) {
-        fail Problem { code: "git_failed", message: "Cannot read branch references" }
-    }
-    if !ok(check) {
+    let tip = branch_tip(t.repo, branch)?
+    if tip.is_none() {
         if req.source is .Existing { fail Problem { code: "not_found", message: "Local branch no longer exists" } }
         if t.unborn() && req.base.is_none() { fail Problem { code: "unborn", message: "Commit before creating a branch" } }
     }
-    let head = if ok(check) { resolve_commit(t.repo, "refs/heads/$branch")? } else { base.clone() }
-    if ok(check) && req.base.is_some() && probe_text(t.repo, ["merge-base", "--is-ancestor", base.clone(), head.clone()]).is_none() {
+    let head = tip.clone() ?? base.clone()
+    if tip.is_some() && req.base.is_some() && probe_text(t.repo, ["merge-base", "--is-ancestor", base.clone(), head.clone()]).is_none() {
         fail Problem { code: "base_mismatch", message: "Existing branch does not contain the requested base",
             hint: "Choose another branch or inspect the existing one. No branch was reset." }
     }
-    for row in trees {
-        if row.branch != branch { continue }
+    if registered_branch(trees, branch)? is .Some(row) {
         if !(req.source is .Ensure) {
             fail Problem { code: "occupied", message: "Branch already checked out", path: row.path.clone(),
                 hint: "Select that checkout or use another branch." }
@@ -98,14 +116,15 @@ fn plan_add(t: Tree, req: Request) -> Provision needs { std.sys.Fs, std.sys.Proc
         if row.head != head { fail checkout_changed(row.path) }
         return Provision { strategy: .Reuse, path: row.path.clone(), head: move head }
     }
-    if ok(check) && req.source is .New {
+    if tip.is_some() && req.source is .New {
         fail Problem { code: "branch_exists", message: "Branch exists. Press Esc then b to reopen it." }
     }
     if !req.path.starts_with("/") { fail Problem { code: "invalid_home", message: "HOME must be absolute" } }
-    if (std.sys.Fs.exists(req.path) ?? true) || trees.any({ row => row.path == req.path }) {
+    let .Ok(target) = try std.sys.Fs.resolve(req.path) else { fail already_exists(req.path) }
+    if (std.sys.Fs.exists(req.path) ?? true) || trees.any({ row => row.path == target }) {
         fail already_exists(req.path)
     }
-    Provision { strategy: if ok(check) { .Attach } else { .Create }, path: req.path.clone(), head: move head }
+    Provision { strategy: if tip.is_some() { .Attach } else { .Create }, path: move target, head: move head }
 }
 
 fn provision(t: Tree, req: Request, preview: bool = false) -> Provision needs { std.sys.Process, std.sys.Fs } fails { Problem } {
@@ -132,11 +151,12 @@ fn provision(t: Tree, req: Request, preview: bool = false) -> Provision needs { 
     args.push(if plan.strategy is .Create { plan.head.clone() } else { req.branch.clone() })
 
     // Different repositories can share a basename and therefore a destination.
-    // Reserve an empty directory atomically even across separate Git writer locks.
+    // Keep the destination absent until Git creates it, so a failed add is retryable.
     let parent = std.path.parent(plan.path) ?? ""
-    if (try std.sys.Fs.make_dir_all(parent)).is_err() || (try std.sys.Fs.create_dir(plan.path)).is_err() {
-        fail already_exists(plan.path)
-    }
+    if (try std.sys.Fs.make_dir_all(parent)).is_err() { fail already_exists(plan.path) }
+    let reservation = lock_directory(parent)?
+    defer std.sys.Fs.close_quiet(move reservation)
+    if std.sys.Fs.exists(plan.path) ?? true { fail already_exists(plan.path) }
     let result = try git(t.repo, args)
     let complete = result is .Ok(out) && ok(out)
     for row in read_trees(t.repo) {
