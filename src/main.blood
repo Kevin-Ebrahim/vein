@@ -24,7 +24,7 @@ fn launch(dir: str, app: str) -> u8 needs { std.sys.Env, std.sys.Process } fails
 fn focus_startup(mut b: Browser, explicit_root: str, cwd: str) {
     let preferred = ""
     for t in b.trees {
-        if t.missing { continue }
+        if !(t.location is .Present) { continue }
         if t.path == explicit_root {
             preferred = t.path.clone()
             break

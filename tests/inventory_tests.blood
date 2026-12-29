@@ -87,7 +87,7 @@ test "porcelain keeps paths intact and recognises detached, locked and stale ent
     assert ts[1].repo == "/dev/my repo"
     assert ts[1].path == "/two\nlines "
     assert ts[1].lock == .Some("reason") && ts[1].label() == "detached"
-    assert ts[2].missing
+    assert ts[2].location is .Missing
 }
 
 test "behind needs a committed branch and a committed primary checkout" {

@@ -6,7 +6,7 @@ struct Tree {
     branch: str = "",
     head: str = "",
     lock: Option<str> = .None,
-    missing: bool = false,
+    location: Location = .Present,
     changes: Option<u64> = .None,
     behind: Option<bool> = .None,
 }
@@ -37,7 +37,7 @@ fn Tree.label(t: Tree) -> str {
 }
 
 fn Tree.summary(t: Tree) -> str {
-    if t.missing { return "missing" }
+    if !(t.location is .Present) { return t.location.label() }
     let suffix = if t.locked() { " · locked" } else if t.behind == .Some(true) { " · behind" } else { "" }
     "${t.status()}$suffix"
 }
@@ -74,7 +74,7 @@ fn parse_trees(data: str) -> Vec<Tree> {
             if field.starts_with("branch refs/heads/") { t.branch = field[18..].clone() }
             if field == "locked" { t.lock = .Some("") }
             if field.starts_with("locked ") { t.lock = .Some(field[7..].clone()) }
-            if field.starts_with("prunable") { t.missing = true }
+            if field.starts_with("prunable") { t.location = .Missing }
         }
         trees.push(move t)
     }
@@ -131,30 +131,20 @@ fn registry(dir: str) -> std.sys.Command {
     probe(dir, ["worktree", "list", "--porcelain", "-z"])
 }
 
-fn registry_entries(out: std.sys.BytesOutput) -> Scan needs { std.sys.Fs } {
+fn registry_entries(dir: str, out: std.sys.BytesOutput) -> Scan needs { std.sys.Fs, std.sys.Process } {
     let result = Scan {}
     if out.status != .Code(0) || out.truncated || out.timed_out { return result }
     // Refuse unrepresentable paths without confusing a real U+FFFD with lossy decoding.
     let .Ok(data) = try std.text.from_utf8_slice(out.stdout.view_of()) else { return result }
     if !data.ends_with("\0\0") { return result }
     result.trees = parse_trees(data)
-    // Git skips its pruning check for locked worktrees and can mark an
-    // inaccessible checkout prunable. Confirm absence without losing its claim.
-    for i in 0..result.trees.len() {
-        let t = result.trees[i]
-        if !t.locked() && !t.missing { continue }
-        if (try std.sys.Fs.lstat(std.path.join(t.path, ".git"))) is .Err(e) {
-            let missing = e.kind is .NotFound || e.kind is .NotDir
-            if !missing { result.failures.push(t.path.clone()) }
-            result.trees[i].missing = missing
-        }
-    }
+    verify_locations(dir, mut result)
     result
 }
 
 fn read_trees(dir: str) -> Vec<Tree> needs { std.sys.Process, std.sys.Fs } {
     let .Some(out) = read_output(registry(dir)) else { return [] }
-    let result = registry_entries(out)
+    let result = registry_entries(dir, out)
     move result.trees
 }
 
@@ -240,7 +230,7 @@ fn check_rows(mut result: Scan) needs { std.sys.Process } {
     for i in 0..result.trees.len() {
         let t = result.trees[i]
         if t.repo != result.trees[primary].repo { primary = i }
-        if t.missing { continue }
+        if !(t.location is .Present) { continue }
         let check = Checks { row: i, status: queries.len() }
         queries.push(status_probe(t.path))
         match ancestry(t, result.trees[primary]) {
@@ -276,14 +266,13 @@ fn inventory(root: str, fast: bool = false) -> Scan needs { std.sys.Process, std
     let outputs = run_queries(queries)
     let seen: Set<str> = Set.new()
     for i in 0..dirs.len() {
-        let entries = if i < outputs.len() { registry_entries(outputs[i]) } else { Scan {} }
+        let entries = if i < outputs.len() { registry_entries(dirs[i], outputs[i]) } else { Scan {} }
         if entries.trees.is_empty() {
             result.failures.push(dirs[i].clone())
             continue
         }
         if !seen.insert(entries.trees[0].repo.clone()) { continue }
-        // A full scan will check access again with git status.
-        if fast { for path in move entries.failures { result.failures.push(move path) } }
+        for path in move entries.failures { result.failures.push(move path) }
         for t in move entries.trees { result.trees.push(move t) }
     }
     if !fast { check_rows(mut result) }
@@ -309,6 +298,7 @@ struct CheckoutInfo {
     locked: bool,
     owner: str,
     reserved: Vec<str>,
+    location: str,
     missing: bool,
     changes: Option<u64>,
     behind: Option<bool>,
@@ -319,6 +309,6 @@ fn info(t: Tree) -> CheckoutInfo {
     CheckoutInfo {
         repo: t.repo.clone(), path: t.path.clone(), branch: t.branch.clone(), head: t.head.clone(),
         primary: t.primary(), detached: t.branch.is_empty(), locked: t.locked(), owner: move claim.owner, reserved: move claim.reserved,
-        missing: t.missing, changes: t.changes, behind: t.behind,
+        location: t.location.label(), missing: t.location is .Missing, changes: t.changes, behind: t.behind,
     }
 }

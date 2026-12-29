@@ -43,7 +43,7 @@ fn comparison_text(c: Comparison, upstream: bool) -> str {
 
 fn detail_lines(t: Tree, data: Inspection) -> Details {
     let d = Details {}
-    if t.missing { d.add("Checkout", "Missing", true); return d }
+    if (try t.require_present()) is .Err(issue) { d.add("Checkout", issue.message, true); return d }
     if data.commit is .Some(c) {
         d.add("Commit", "${short_head(t)} · ${c.date} · ${c.subject}")
     } else { d.add("Commit", if t.unborn() { "No commits yet" } else { "unavailable" }) }

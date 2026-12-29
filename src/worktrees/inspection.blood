@@ -86,8 +86,9 @@ fn check_checkout(mut selected: Tree) -> Inspection needs { std.sys.Process, std
         if row.path != selected.path || row.branch != selected.branch { continue }
         selected = row.clone()
         let data = Inspection { checkout: info(row) }
-        if row.missing {
-            data.removal_blocker = .Some(Problem { code: "missing", message: "Worktree is missing" })
+        if (try row.require_present()) is .Err(issue) {
+            data.removal_blocker = .Some(move issue)
+            if row.location is .Unverified { data.unavailable.push("checkout") }
             return data
         }
         let link: Option<std.sys.Stat> = .None
@@ -119,7 +120,7 @@ fn check_checkout(mut selected: Tree) -> Inspection needs { std.sys.Process, std
 
 fn inspect_checkout(mut selected: Tree, measure: bool = true) -> Inspection needs { std.sys.Process, std.sys.Fs } fails { Problem } {
     let data = check_checkout(mut selected)?
-    if selected.missing { return data }
+    if !(selected.location is .Present) { return data }
     if !selected.unborn() {
         data.commit = latest(selected)
         if data.commit.is_none() { data.unavailable.push("commit") }

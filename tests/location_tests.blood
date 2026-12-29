@@ -1,0 +1,75 @@
+namespace vein
+
+test "a replacement repository cannot supply status, overlaps or a launch path for an old registration" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-identity")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let a = temp.join("first")?
+        let b = temp.join("second")?
+        let path = temp.join("shared")?
+        init_repo(a)?
+        init_repo(b)?
+        let original = checkout(a)?
+        let req = Request { branch: "topic", path: path.clone(), owner: "one", reserve: ["src"] }
+        let _ = provision(original, req)?
+        let browser = Browser { root: a.clone(), trees: scan(a) }
+        filter(mut browser, path)
+        std.sys.Fs.rename(path, temp.join("offline")?)?
+        assert create_tree(checkout(b)?, "topic", path).is_empty()
+        std.sys.write_text(temp.join("shared/other-repo.txt")?, "unrelated")?
+        for fast in [true, false] {
+            let result = inventory(a, fast)
+            assert result.failures == [path.clone()]
+            assert result.trees[1].owner() == "one" && result.trees[1].changes.is_none()
+        }
+        let report = overlap(original, ["other-repo.txt"])
+        assert report.skipped.len() == 1 && report.hits.is_empty()
+        press(mut browser, terminal.KEY_ENTER)
+        assert browser.launch.is_empty() && !browser.note.is_empty()
+        assert (try plan_removal(browser.trees[1])).is_err()
+        assert std.sys.Fs.exists(temp.join("shared/other-repo.txt")?)?
+    }
+}
+
+test "a separate Git directory is never offered as a checkout" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-admin")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let main = temp.join("project")?
+        let admin = temp.join("git-admin")?
+        let linked = temp.join("topic")?
+        assert ok(git(temp.path(), ["init", "--separate-git-dir=$admin", "-b", "main", main.clone()])?)
+        advance(main)?
+        assert ok(git(main, ["worktree", "add", "-b", "topic", linked.clone()])?)
+        let rows = inventory(main, true)
+        assert rows.trees.len() == 2 && rows.trees[0].path == main && rows.trees[1].repo == main
+        let opts = cli.parse<Options>(["-C", linked.clone(), "path", "main"])?
+        assert (try path_command(opts, "main")).is_err()
+        assert ok(git(main, ["config", "core.worktree", "../project"])?)
+        assert path_command(opts, "main")?.out == "$main\n"
+        assert inventory(linked).failures.is_empty()
+    }
+}
+
+test "a missing nested worktree cannot redirect commands to its enclosing checkout" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-nested")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("project")?
+        let path = temp.join("project/inside")?
+        init_repo(repo)?
+        let req = Request { branch: "topic", path: path.clone(), owner: "one" }
+        let _ = provision(checkout(repo)?, req)?
+        std.sys.Fs.rename(std.path.join(path, ".git"), temp.join("saved")?)?
+        let child = std.path.join(path, "src")
+        let sibling = temp.join("project/inside-other")?
+        std.sys.Fs.create_dir(child)?
+        std.sys.Fs.create_dir(sibling)?
+        assert (try checkout(path)) is .Err(e) && e.code == "missing"
+        assert (try checkout(child)) is .Err(e) && e.code == "missing"
+        assert checkout(sibling)?.path == repo
+    }
+}

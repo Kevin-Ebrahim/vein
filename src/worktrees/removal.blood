@@ -7,7 +7,7 @@ fn removable(t: Tree) fails { Problem } {
         if !t.owner().is_empty() { issue.hint = "Ask the owner to run vein release PATH --owner ${t.owner()} before previewing removal." }
         fail issue
     }
-    if t.missing { fail Problem { code: "missing", message: "Worktree is missing", hint: "Check the mount or repair the registration." } }
+    t.require_present()?
     if t.branch.is_empty() { fail Problem { code: "detached", message: "Attach a branch before removing a detached checkout" } }
     if t.unborn() { fail Problem { code: "unborn", message: "Branch has no commit to keep", hint: "Commit before removing this checkout." } }
     let .Some(count) = t.changes else { fail Problem { code: "unknown", message: "Cannot check worktree", hint: "Check Git status and refresh." } }

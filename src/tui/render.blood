@@ -60,7 +60,7 @@ fn cursor_mark(mut v: tui.View<Msg>, p: Ink, selected: bool) {
 
 // Narrow panes keep both the change count and ownership visible.
 priv fn row_status(t: Tree, narrow: bool, show_owner: bool) -> str {
-    if t.missing { return "missing" }
+    if !(t.location is .Present) { return t.location.label() }
     let owner = t.owner()
     let status = t.status()
     if show_owner && !owner.is_empty() {
@@ -116,7 +116,7 @@ fn draw_list(b: Browser, p: Ink, compact: bool, room: u64, mut v: tui.View<Msg>)
             let bg = if selected { p.focus } else { ui.tokens.PackedColor.default() }
             let fg = if selected { p.accent } else { ui.tokens.PackedColor.default() }
             let pending = b.pending.contains(b.visible[i])
-            let warn = !pending && (t.missing || t.changes != .Some(0) || t.locked())
+            let warn = !pending && (!(t.location is .Present) || t.changes != .Some(0) || t.locked())
             let owner = t.owner()
             let status = if pending && (wide || !t.locked()) { "checking…" } else { row_status(t, narrow, wide) }
             v.row(.{ width: .Fill, height: .Fixed(1), background: bg }) { mut v =>

@@ -49,7 +49,6 @@ fn set_claim(t: Tree, owner: str, action: ClaimAction, paths: Vec<str> = []) -> 
     defer std.sys.Fs.Lock.release(move guard)
     let trees = read_trees(t.repo)
     let row = registered_checkout(t, trees)?
-    if row.missing { fail Problem { code: "missing", message: "Worktree is missing", path: t.path.clone() } }
     let reservation = lock_directory(row.path)?
     defer std.sys.Fs.close_quiet(move reservation)
     let _ = linked_metadata(row)?

@@ -40,7 +40,8 @@ fn check_reuse(t: Tree, owner: str) needs { std.sys.Fs, std.sys.Process } fails 
         fail Problem { code: "primary", message: "Branch belongs to the primary checkout",
             path: t.path.clone(), hint: "Choose a new branch for isolated work." }
     }
-    if t.missing || !(std.sys.Fs.exists(t.path) ?? false) {
+    t.require_present()?
+    if !(std.sys.Fs.exists(t.path) ?? false) {
         fail Problem { code: "missing", message: "Checkout is missing", path: t.path.clone(),
             hint: "Check the mount or repair the registration." }
     }
@@ -95,7 +96,7 @@ fn plan_add(t: Tree, req: Request) -> Provision needs { std.sys.Fs, std.sys.Proc
         fail Problem { code: "invalid_branch", message: "Invalid branch name", hint: "Use a local branch name like feat/search." }
     }
     let trees = read_trees(t.repo)
-    if !trees.any({ row => row.path == t.path && row.branch == t.branch && row.head == t.head && !row.missing }) {
+    if !trees.any({ row => row.path == t.path && row.branch == t.branch && row.head == t.head && row.location is .Present }) {
         fail checkout_changed(t.path)
     }
     let base = if req.base is .Some(rev) { resolve_commit(t.path, rev)? } else { t.head.clone() }

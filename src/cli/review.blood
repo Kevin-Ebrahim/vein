@@ -38,7 +38,9 @@ fn review_command(o: Options, root: str) -> Reply needs { std.tasks.Tasks, std.s
     let rows = std.tasks.for_n_bounded(linked.len(), 4) { i => review_row(linked[i]) }
     let data = Review { worktrees: move rows, failures: move result.failures }
     for row in data.worktrees {
-        if !row.unavailable.is_empty() { data.failures.push(row.checkout.path.clone()) }
+        if !row.unavailable.is_empty() && !data.failures.contains(row.checkout.path) {
+            data.failures.push(row.checkout.path.clone())
+        }
     }
     let error: Option<Problem> = .None
     if !data.failures.is_empty() {

@@ -18,7 +18,7 @@ fn jump_to_peer(mut b: Browser) {
     b.mode = .Browse
     for i in 0..b.trees.len() {
         let t = b.trees[i]
-        if t.path == hit.peer_path && t.branch == hit.peer_branch && t.repo == repo && !t.missing {
+        if t.path == hit.peer_path && t.branch == hit.peer_branch && t.repo == repo && t.location is .Present {
             let path = hit.peer_path.clone()
             if b.review.active { b.review = ReviewView {}; b.generation += 1 }
             if !b.visible.contains(i) { b.query = "" }

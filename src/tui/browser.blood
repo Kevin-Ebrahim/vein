@@ -180,7 +180,8 @@ fn browse_key(mut b: Browser, code: u32) -> tui.Action needs { std.sys.Process, 
         if !b.note.is_empty() { return .Redraw }
         return preview_removal(mut b)
     } else if code == terminal.KEY_ENTER || code == 't' {
-        if b.trees[b.visible[b.cursor]].missing { b.note = "Checkout is missing"; return .Redraw }
+        let t = b.trees[b.visible[b.cursor]]
+        let _ = revalidate(t) catch { err => { b.note = err.message.clone(); return .Redraw } }
         b.launch = if code == 't' { "shell" } else { "nvim" }
         return .Quit
     } else if code == terminal.KEY_RIGHT || code == terminal.KEY_LEFT {

@@ -168,7 +168,7 @@ struct OverlapRead {
 
 fn read_overlap(t: Tree, paths: Vec<str>) -> OverlapRead needs { std.sys.Process, std.sys.Fs } {
     let read = OverlapRead { tree: t.clone(), claim: t.claim() }
-    if t.missing { read.issue = "missing"; return read }
+    if (try t.require_present()) is .Err(issue) { read.issue = issue.code.clone(); return read }
     let .Some(scope) = overlap_scope(t.path, paths) else { read.issue = "path_unavailable"; return read }
     let .Some(work) = working_paths(t, scope.paths) else { read.issue = "status_unavailable"; return read }
     // A blocking file can widen Git's pathspec. Only the original requests
@@ -300,7 +300,7 @@ fn same_checkouts(before: Vec<Tree>, after: Vec<Tree>) -> bool {
         let old = before[i]
         let new = after[i]
         if old.path != new.path || old.branch != new.branch || old.head != new.head ||
-            old.missing != new.missing || old.lock != new.lock { return false }
+            old.location != new.location || old.lock != new.lock { return false }
     }
     true
 }
@@ -317,7 +317,7 @@ fn overlap(selected: Tree, paths: Vec<str>) -> OverlapReport needs { std.sys.Pro
     let found = false
     for row in trees {
         if row.path == selected.path && row.repo == selected.repo && row.branch == selected.branch &&
-            row.head == selected.head && row.lock == selected.lock && !row.missing { found = true }
+            row.head == selected.head && row.lock == selected.lock && row.location is .Present { found = true }
     }
     if !found { report.skip(selected.path, "checkout_changed"); return report }
     if trees.len() == 1 { return report }

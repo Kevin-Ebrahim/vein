@@ -1,0 +1,96 @@
+namespace vein
+
+// A path in Git's registry is a claim about a location. An offline checkout
+// and a path occupied by a different repository require different responses.
+@derive(Copy, std.Eq)
+enum Location { Present, Missing, Unverified }
+
+fn Location.label(value: Location) -> str {
+    match value {
+        .Present => "present",
+        .Missing => "missing",
+        .Unverified => "unverified",
+    }
+}
+
+fn Tree.require_present(t: Tree) fails { Problem } {
+    match t.location {
+        .Present => {},
+        .Missing => fail Problem { code: "missing", message: "Checkout is missing", path: t.path.clone(),
+            hint: "Check the mount or restore the checkout. Its Git registration and claims still exist." },
+        .Unverified => fail Problem { code: "changed_checkout", message: "Cannot verify the checkout at its registered path",
+            path: t.path.clone(), hint: "Check git worktree list and the checkout’s .git link before continuing." },
+    }
+}
+
+// A separate Git directory can appear as the primary worktree in porcelain.
+// Use only a working root that Git independently associates with this admin
+// directory. Never offer the admin directory itself as a place to work.
+priv fn primary_root(source: str, reported: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    for dir in [source.clone(), reported.clone()] {
+        let .Ok(top) = try git_path(dir, "--show-toplevel") else { continue }
+        if top == reported || !(std.sys.Fs.exists(std.path.join(top, ".git")) ?? false) { continue }
+        if (git_path(top, "--absolute-git-dir") ?? "") == reported &&
+            (git_path(top, "--git-common-dir") ?? "") == reported {
+            return .Some(move top)
+        }
+    }
+    .None
+}
+
+priv fn referral(path: str, base: str, prefix: str = "") -> Option<str> needs { std.sys.Fs } {
+    let .Ok(stat) = try std.sys.Fs.lstat(path) else { return .None }
+    if !(stat.kind is .File) || stat.len > 65536 { return .None }
+    let data = std.sys.Fs.read_text(path) ?? ""
+    if !data.starts_with(prefix) { return .None }
+    let end = if data.ends_with("\n") { data.len()-1 } else { data.len() }
+    if end <= prefix.len() { return .None }
+    let target = data[prefix.len()..end].clone()
+    let full = if target.starts_with("/") { move target } else { std.path.join(base, target) }
+    let resolved: Option<str> = try std.sys.Fs.resolve(full)
+    resolved
+}
+
+fn points_back(admin: str, marker: str) -> bool needs { std.sys.Fs } {
+    referral(std.path.join(admin, "gitdir"), admin) == .Some(marker.clone())
+}
+
+// Confirm both directions using the gitfile and its private administration
+// directory. This keeps inventory reads independent of checkout count in Git
+// subprocesses and also handles relative worktree links.
+priv fn linked_location(path: str, common: str) -> Location needs { std.sys.Fs } {
+    let marker = std.path.join(path, ".git")
+    if (try std.sys.Fs.lstat(marker)) is .Err(e) {
+        if e.kind is .NotFound || e.kind is .NotDir { return .Missing }
+        return .Unverified
+    }
+    let .Some(admin) = referral(marker, path, "gitdir: ") else { return .Unverified }
+    if (std.path.parent(admin) ?? "") != std.path.join(common, "worktrees") { return .Unverified }
+    if referral(std.path.join(admin, "commondir"), admin) != .Some(common.clone()) { return .Unverified }
+    if !points_back(admin, marker) { return .Unverified }
+    .Present
+}
+
+fn verify_locations(source: str, mut scan: Scan) needs { std.sys.Process, std.sys.Fs } {
+    if scan.trees.is_empty() { return }
+    let reported = scan.trees[0].repo.clone()
+    let common = reported.clone()
+    if scan.trees[0].primary() {
+        let marker = std.path.join(reported, ".git")
+        if (try std.sys.Fs.stat(marker)) is .Ok(s) && s.kind is .Dir {
+            common = std.sys.Fs.resolve(marker) ?? marker.clone()
+        } else if primary_root(source, reported) is .Some(top) {
+            for i in 0..scan.trees.len() { scan.trees[i].repo = top.clone() }
+            scan.trees[0].path = top.clone()
+        } else {
+            scan.trees.clear()
+            return
+        }
+    }
+    for i in 0..scan.trees.len() {
+        if scan.trees[i].primary() { continue }
+        let where = linked_location(scan.trees[i].path, common)
+        scan.trees[i].location = where
+        if where is .Unverified { scan.failures.push(scan.trees[i].path.clone()) }
+    }
+}

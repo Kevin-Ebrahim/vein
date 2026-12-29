@@ -15,7 +15,7 @@ fn enqueue_scan(mut b: Browser, requests: std.sync.Channel<ScanRequest>) {
         for i in b.visible { let _ = b.pending.insert(i) }
     } else {
         for i in 0..b.trees.len() {
-            if !b.trees[i].missing { let _ = b.pending.insert(i) }
+            if b.trees[i].location is .Present { let _ = b.pending.insert(i) }
         }
     }
     replace_request(requests, move request)
@@ -53,7 +53,7 @@ fn refresh_rows(request: ScanRequest, inbox: std.sync.Channel<Msg>, waker: termi
     }
     std.tasks.for_n_unordered(request.rows.len(), 4) { i =>
         let t = request.rows[i]
-        if t.missing { return }
+        if !(t.location is .Present) { return }
         let primary = i
         while primary > 0 && request.rows[primary-1].repo == t.repo { primary -= 1 }
         let changes: Option<u64> = .None
@@ -80,7 +80,7 @@ fn apply_update(mut b: Browser, move msg: Msg) -> tui.Action {
         .Read { id, result } => apply_read(mut b, id, move result),
         .Reviewed { generation, index, row } => {
             if generation != b.generation || !b.review.active || !b.pending.remove(index) { return .None }
-            if !row.unavailable.is_empty() { b.scan_errors += 1 }
+            if !row.unavailable.is_empty() && b.trees[index].location is .Present { b.scan_errors += 1 }
             if row.candidate() { b.review.candidates += 1 }
             b.review.rows.insert(index, move row)
             .Redraw

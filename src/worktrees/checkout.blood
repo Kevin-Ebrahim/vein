@@ -46,6 +46,7 @@ fn revalidate(t: Tree) -> Tree needs { std.sys.Process, std.sys.Fs } fails { Pro
 fn registered_checkout(t: Tree, trees: Vec<Tree>) -> Tree fails { Problem } {
     for row in trees {
         if row.path == t.path && row.repo == t.repo && row.branch == t.branch && row.head == t.head {
+            row.require_present()?
             return row.clone()
         }
     }
@@ -100,13 +101,24 @@ fn local_files(path: str) -> Option<LocalFiles> needs { std.sys.Process } {
 }
 
 fn checkout(dir: str, exact: bool = false) -> Tree needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let location = std.sys.Fs.resolve(dir) ?? ""
     let path = git_path(dir, "--show-toplevel")?
-    if exact && (std.sys.Fs.resolve(dir) ?? "") != path {
+    if exact && location != path {
         fail Problem { code: "not_root", message: "Expected an exact checkout root",
             path: path.clone(), hint: "Review the full checkout path before continuing." }
     }
-    for t in read_trees(path) {
-        if t.path == path && !t.missing {
+    let trees = read_trees(dir)
+    // Git can walk up into a parent repository after a nested .git is
+    // removed. Treat the most specific registered checkout as authoritative.
+    for t in trees {
+        if t.path.len() > path.len() && (t.path == location || std.path.is_under_in(.Posix, location, t.path)) {
+            t.require_present()?
+            fail checkout_changed(t.path)
+        }
+    }
+    for t in trees {
+        if t.path == path {
+            t.require_present()?
             if !t.primary() { let _ = linked_metadata(t)? }
             return t.clone()
         }
@@ -125,10 +137,7 @@ fn linked_metadata(t: Tree) -> std.sys.Stat needs { std.sys.Fs, std.sys.Process 
         fail checkout_changed(t.path)
     }
     let admin = git_path(t.path, "--absolute-git-dir")?
-    let text = std.sys.Fs.read_text(std.path.join(admin, "gitdir")) ?? ""
-    let target = if text.ends_with("\n") { text[..text.len()-1].clone() } else { text.clone() }
-    let back = if target.starts_with("/") { target.clone() } else { std.path.join(admin, target) }
-    if (std.sys.Fs.resolve(back) ?? "") != marker { fail checkout_changed(t.path) }
+    if !points_back(admin, marker) { fail checkout_changed(t.path) }
     link
 }
 

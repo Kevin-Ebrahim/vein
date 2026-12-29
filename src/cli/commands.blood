@@ -31,7 +31,7 @@ fn list_command(o: Options, root: str) -> Reply needs { std.sys.Fs, std.sys.Proc
 fn path_command(o: Options, branch: str) -> Reply needs { std.sys.Process, std.sys.Fs } fails { Problem } {
     let from = checkout(o.directory())?
     if registered_branch(read_trees(from.repo), branch)? is .Some(t) {
-        if t.missing { fail Problem { code: "missing", message: "Checkout is missing", path: t.path.clone() } }
+        t.require_present()?
         if !t.primary() { let _ = linked_metadata(t)? }
         if !o.json && display(t.path) != t.path { fail usage("Use --json for a path containing control characters") }
         return response("path", o.json, info(t), "${t.path}\n")
