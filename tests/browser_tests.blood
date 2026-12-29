@@ -1,7 +1,7 @@
 namespace vein
 
 test "compact inventory keeps similar branches distinct and search restores the selection" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let b = Browser { root: "/dev", failures: 1, trees: [
             Tree { repo: "/dev/one", path: "/dev/one", branch: "main" },
             Tree { repo: "/dev/one", path: "/a", branch: "fix/similar-feature-name-298", changes: .Some(0) },
@@ -25,7 +25,7 @@ test "compact inventory keeps similar branches distinct and search restores the 
 }
 
 test "a filtered action still requires explicit confirmation to remove a checkout" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert !redirected_git()
         let temp = std.r#test.TempDir.with_prefix("vein-browser")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -50,7 +50,7 @@ test "a filtered action still requires explicit confirmation to remove a checkou
 }
 
 test "overlap can jump from a filtered branch to a hidden peer" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert !redirected_git()
         let temp = std.r#test.TempDir.with_prefix("vein-browser")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -71,5 +71,33 @@ test "overlap can jump from a filtered branch to a hidden peer" {
         assert app.contains("1 checked") && app.contains("0 skipped")
         press(mut b, terminal.KEY_ENTER)
         assert b.mode is .Browse && b.query.is_empty() && b.selected_path() == path
+    }
+}
+
+test "a coordinator jumps to either side of an overlap outside the active filter" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-jump")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("project")?
+        let a = temp.join("first")?
+        let b = temp.join("second")?
+        init_repo(repo)?
+        let primary = checkout(repo)?
+        assert create_tree(primary, "one", a).is_empty()
+        assert create_tree(primary, "two", b).is_empty()
+        for path in [a.clone(), b.clone()] { std.sys.write_text(std.path.join(path, "shared"), "work")? }
+        for key in [terminal.KEY_LEFT, terminal.KEY_RIGHT] {
+            let browser = Browser { root: repo.clone(), query: "main", trees: scan(repo) }
+            filter(mut browser, repo)
+            press(mut browser, 'O')
+            let app = tui.TestApp.new_mono<Msg>(80, 15)
+            app.draw { mut v => draw(browser, mut v) }
+            assert app.contains("All pairs") && app.contains("shared") && app.contains("one") && app.contains("two")
+            press(mut browser, 'r')
+            press(mut browser, key)
+            let expected = if key == terminal.KEY_LEFT { a } else { b }
+            assert browser.mode is .Browse && browser.selected_path() == expected
+        }
     }
 }

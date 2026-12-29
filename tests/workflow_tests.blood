@@ -16,7 +16,7 @@ test "advancing the primary checkout makes an untouched branch behind" {
 }
 
 test "create and remove a linked checkout without losing local files or the branch" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert !redirected_git()
         let temp = std.r#test.TempDir.with_prefix("vein")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -73,7 +73,7 @@ test "filter by branch and show an empty result in a small terminal" {
 }
 
 test "details compare the selected branch and explain ignored files without losing the filter" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert !redirected_git()
         let temp = std.r#test.TempDir.with_prefix("vein")?
         defer std.r#test.TempDir.close_quiet(move temp)

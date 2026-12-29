@@ -22,7 +22,7 @@ test "only the latest requested read can replace the current view" {
 }
 
 test "cancelling a disk check preserves the search and discards its delayed reply" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let b = Browser { root: "/repo", query: "main", trees: [
             Tree { repo: "/repo", path: "/repo", branch: "main" },
         ] }

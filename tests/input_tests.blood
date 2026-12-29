@@ -1,7 +1,7 @@
 namespace vein
 
 test "filtered paths stay visible, paste matches the displayed path and Ctrl-U clears it" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let b = Browser { root: "/home/a/Dev", home: "/home/a", trees: [
             Tree { repo: "/home/a/Dev/billing/api", path: "/home/a/Dev/billing/api", branch: "fix/retry" },
             Tree { repo: "/home/a/Dev/stock/api", path: "/home/a/Dev/stock/api", branch: "fix/retry" },

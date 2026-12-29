@@ -1,7 +1,7 @@
 namespace vein
 
 test "the cleanup view focuses linked checkouts and keeps individual confirmation" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert !redirected_git()
         let temp = std.r#test.TempDir.with_prefix("vein-cleanup")?
         defer std.r#test.TempDir.close_quiet(move temp)

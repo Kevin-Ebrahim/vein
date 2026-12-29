@@ -11,15 +11,17 @@ fn OverlapView.len(view: OverlapView) -> u64 {
     view.report.hits.len() + view.report.skipped.len()
 }
 
-fn jump_to_peer(mut b: Browser) {
+fn jump_to_peer(mut b: Browser, left: bool) {
     if b.shared.cursor >= b.shared.report.hits.len() { return }
     let hit = b.shared.report.hits[b.shared.cursor]
     let repo = b.trees[b.visible[b.cursor]].repo
+    let target = if left { hit.local_checkout } else { hit.peer_path }
+    let branch = if left { hit.local_branch } else { hit.peer_branch }
     b.mode = .Browse
     for i in 0..b.trees.len() {
         let t = b.trees[i]
-        if t.path == hit.peer_path && t.branch == hit.peer_branch && t.repo == repo && t.location is .Present {
-            let path = hit.peer_path.clone()
+        if t.path == target && t.branch == branch && t.repo == repo && t.location is .Present {
+            let path = target.clone()
             if b.review.active { b.review = ReviewView {}; b.generation += 1 }
             if !b.visible.contains(i) { b.query = "" }
             filter(mut b, path)
@@ -35,22 +37,26 @@ fn draw_shared(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
     let cursor = b.shared.cursor
     let count = b.shared.len()
     let width = v.width()
-    let show_sources = width >= 76
-    let branch_width = std.num.min(46u16, width / 2 - if show_sources { 9 } else { 0 })
+    let show_sources = !report.all && width >= 76
+    let branch_width = if report.all { std.num.min(140u16, width) * 3 / 10 }
+        else { std.num.min(46u16, width / 2 - if show_sources { 9 } else { 0 }) }
     let room = room_for(v.height().to_u64(), if compact { 4 } else { 9 })
     let start = window_start(cursor, count, room)
     let end = std.num.min(count, start + room)
     let skipped = report.skipped.len()
     v.col(page_box(compact)) { mut v =>
-        heading(mut v, p, "Overlap · ${t.label()}", count, cursor)
+        let title = if report.all { "All pairs · ${t.name()}" } else { "Overlap · ${t.label()}" }
+        heading(mut v, p, title, count, cursor)
         let matches = if report.hits.len() == 1 { "1 match" } else { "${report.hits.len()} matches" }
-        v.text(" $matches · ${report.checked} checked · $skipped skipped",
+        let unit = if report.all { "pairs" } else { "checked" }
+        v.text(" $matches · ${report.checked} $unit · $skipped skipped",
             .{ foreground: if skipped > 0 { p.warning } else { p.muted } })
         if !compact {
             v.spacer(.Fill, .Fixed(1))
             v.row(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
                 v.text("   PATH", .{ width: .Fill, foreground: p.muted })
-                v.text(" ALSO IN", .{ width: .Fixed(branch_width), foreground: p.muted })
+                if report.all { v.text(" ← FIRST", .{ width: .Fixed(branch_width), foreground: p.muted }) }
+                v.text(if report.all { " → SECOND" } else { " ALSO IN" }, .{ width: .Fixed(branch_width), foreground: p.muted })
                 if show_sources {
                     v.text(" HERE       THERE     ", .{ foreground: p.muted })
                 }
@@ -67,10 +73,11 @@ fn draw_shared(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
                     cursor_mark(mut v, p, selected)
                     if i < report.hits.len() {
                         let hit = report.hits[i]
-                        let name = if hit.peer_branch.is_empty() { "detached" } else { hit.peer_branch.clone() }
-                        let owner = if hit.peer_owner.is_empty() { "" } else { " @${hit.peer_owner}" }
                         v.text_untrusted(hit.label(), .{ width: .Fill, cut: .Middle, bold: selected })
-                        v.text_untrusted(" $name$owner", .{ width: .Fixed(branch_width), foreground: p.owner, cut: .Middle })
+                        if report.all {
+                            v.text_untrusted(" ${hit.side(true)}", .{ width: .Fixed(branch_width), foreground: p.owner, cut: .Middle })
+                        }
+                        v.text_untrusted(" ${hit.side(false)}", .{ width: .Fixed(branch_width), foreground: p.owner, cut: .Middle })
                         if show_sources {
                             v.text(" ${touch_label(hit.ours)}", .{ width: .Fixed(11) })
                             v.text(" ${touch_label(hit.theirs)}", .{ width: .Fixed(11) })
@@ -88,6 +95,7 @@ fn draw_shared(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
             let hit = report.hits[cursor]
             let description = hit.context()
             context = if !description.is_empty() { description }
+                else if report.all { "← ${touch_label(hit.ours)} · → ${touch_label(hit.theirs)}" }
                 else if show_sources { short_path(b.home, hit.peer_path) } else {
                 "Here ${touch_label(hit.ours)} · there ${touch_label(hit.theirs)}"
             }
@@ -97,9 +105,16 @@ fn draw_shared(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
         v.text_untrusted(" $context", .{ foreground: p.muted, width: .Fill, cut: .Middle })
         v.row(.{ width: .Fill, height: .Fixed(1), clip: true }) { mut v =>
             hint(mut v, p, "Esc", "back")
-            if cursor < report.hits.len() { hint(mut v, p, "Enter", "go to peer") }
+            if cursor < report.hits.len() {
+                if report.all { hint(mut v, p, "←→", "go to side") }
+                else { hint(mut v, p, "Enter", "go to peer") }
+            }
             hint(mut v, p, "r", "refresh")
-            if width >= 60 { hint(mut v, p, "Space", "details") }
+            if width >= 52 {
+                if report.all { hint(mut v, p, "o", "selected") }
+                else { hint(mut v, p, "O", "all pairs") }
+            }
+            if !report.all && width >= 69 { hint(mut v, p, "Space", "details") }
         }
     }
 }

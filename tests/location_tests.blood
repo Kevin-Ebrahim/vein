@@ -1,7 +1,7 @@
 namespace vein
 
 test "a replacement repository cannot supply status, overlaps or a launch path for an old registration" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert !redirected_git()
         let temp = std.r#test.TempDir.with_prefix("vein-identity")?
         defer std.r#test.TempDir.close_quiet(move temp)

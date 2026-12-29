@@ -27,6 +27,7 @@ fn action_picker(selected: bool) -> Picker {
         p.items.push(Choice { code: 't', key: "t", label: "Open a shell" })
         p.items.push(Choice { code: ' ', key: "Space", label: "Inspect worktree details" })
         p.items.push(Choice { code: 'o', key: "o", label: "Find overlapping changes" })
+        p.items.push(Choice { code: 'O', key: "O", label: "Check overlap across all project pairs" })
     }
     p.items.push(Choice { code: '/', key: "/", label: "Find project, branch, path, @owner" })
     if selected {

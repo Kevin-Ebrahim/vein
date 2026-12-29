@@ -173,6 +173,7 @@ fn browse_key(mut b: Browser, code: u32) -> tui.Action needs { std.sys.Process, 
         b.mode = .Existing
     } else if code == ' ' { start_read(mut b, .Details) }
     else if code == 'o' { start_read(mut b, .Overlap) }
+    else if code == 'O' { start_read(mut b, .AllPairs) }
     else if code == 's' { start_read(mut b, .Size) }
     else if code == 'd' {
         let t = b.trees[b.visible[b.cursor]]
@@ -231,18 +232,18 @@ fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action needs { std.sys.Proc
         if code == terminal.KEY_ESCAPE { return .Redraw }
     }
     if b.mode is .Details || b.mode is .Overlap {
-        let current = if b.mode is .Details { ' ' } else { 'o' }
+        let current = if b.mode is .Details { ' ' } else if b.shared.report.all { 'O' } else { 'o' }
         if code == terminal.KEY_ESCAPE || code == 'q' || code == current {
             cancel_read(mut b)
             b.mode = .Browse
             b.details = Details {}
             b.shared = OverlapView {}
-        } else if code == 'r' || code == ' ' || code == 'o' {
+        } else if code == 'r' || code == ' ' || code == 'o' || code == 'O' {
             return browse_key(mut b, if code == 'r' { current } else { code })
         } else if b.mode is .Details {
             navigate(mut b.details.cursor, b.details.lines.len(), code)
-        } else if code == terminal.KEY_ENTER {
-            jump_to_peer(mut b)
+        } else if code == terminal.KEY_ENTER || (b.shared.report.all && (code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT)) {
+            jump_to_peer(mut b, code == terminal.KEY_LEFT)
             if b.mode is .Browse { b.shared = OverlapView {} }
         } else {
             let count = b.shared.len()

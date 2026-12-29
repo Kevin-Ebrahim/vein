@@ -1,7 +1,7 @@
 namespace vein
 
 @derive(Copy)
-enum ReadKind { Details, Overlap, Size }
+enum ReadKind { Details, Overlap, AllPairs, Size }
 
 struct ReadRequest {
     id: u64,
@@ -23,6 +23,10 @@ fn start_read(mut b: Browser, kind: ReadKind) {
     match kind {
         .Details => b.mode = .Details,
         .Overlap => b.mode = .Overlap,
+        .AllPairs => {
+            b.mode = .Overlap
+            b.shared.report.all = true
+        },
         .Size => b.note = "Measuring disk usage…   Esc cancel",
     }
 }
@@ -38,7 +42,7 @@ fn read_request(b: Browser) -> Option<ReadRequest> {
     .Some(ReadRequest { id: b.read_id, kind, row: b.trees[b.visible[b.cursor]].clone() })
 }
 
-fn run_read(job: ReadRequest) -> Msg needs { std.sys.Process, std.sys.Fs } {
+fn run_read(job: ReadRequest) -> Msg needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
     let result: ReadResult = match job.kind {
         .Details => {
             let updated = job.row.clone()
@@ -46,6 +50,7 @@ fn run_read(job: ReadRequest) -> Msg needs { std.sys.Process, std.sys.Fs } {
             .Details { updated: move updated, details: move details }
         },
         .Overlap => .Overlap(overlap(job.row, [])),
+        .AllPairs => .Overlap(overlap_all(job.row, [])),
         .Size => .Size(disk_bytes(job.row.path)),
     }
     .Read { id: job.id, result: move result }
