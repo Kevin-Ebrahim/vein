@@ -93,20 +93,34 @@ fn probe(dir: str, words: Vec<str>) -> std.sys.Command {
     cmd
 }
 
-// Both the pipe read and wait honour task cancellation. run_bytes alone
-// waits for process exit. Keep exact Git bytes and reap the whole group on error.
+// Use one capture buffer, keep Git's exact bytes, and reap the group on
+// cancellation. A silent pipe may have been inherited by a grandchild.
 fn read_output(cmd: std.sys.Command) -> Option<std.sys.BytesOutput> needs { std.sys.Process } {
     if std.tasks.scope_cancelled() { return .None }
     let .Ok(child) = try std.sys.spawn_io(cmd, .{
         stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
     }) else { return .None }
     let bytes = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let exited = false
     loop {
-        let .Ok(count) = try child.read_stdout_some(mut bytes) else { break }
-        if bytes.len() > std.sys.MAX_CAPTURE_BYTES { break }
-        if count == 0 {
-            let .Ok(status) = try std.sys.IoChild.wait(move child) else { return .None }
-            return .Some(std.sys.BytesOutput { status, stdout: std.bytes.Bytes.into_vec(move bytes) })
+        chunk.clear()
+        let wait = if exited { 0u64 } else { 50_000_000u64 }
+        match try child.read_stdout_within(mut chunk, wait) {
+            .Ok(0) => {
+                let .Ok(status) = try std.sys.IoChild.wait(move child) else { return .None }
+                return .Some(std.sys.BytesOutput { status, stdout: std.bytes.Bytes.into_vec(move bytes) })
+            },
+            .Ok(n) => {
+                if bytes.len() + n > std.sys.MAX_CAPTURE_BYTES { break }
+                bytes.push_bytes(chunk.view_of())
+            },
+            .Err(e) => {
+                if exited || !(e.kind is .TimedOut) || std.tasks.scope_cancelled() { break }
+                let .Ok(done) = try child.wait_within(0) else { break }
+                // After exit, drain only bytes already in the pipe.
+                exited = done.is_some()
+            },
         }
     }
     std.sys.IoChild.abort(move child)
