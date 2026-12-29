@@ -58,42 +58,6 @@ fn create_tree(t: Tree, branch: str, path: str, source: BranchSource = .New) -> 
     ""
 }
 
-fn removal_block(t: Tree) -> str {
-    if t.primary() { return "Cannot remove the primary checkout" }
-    if t.locked() { return "Worktree is locked" }
-    if t.missing { return "Worktree is missing" }
-    if t.branch.is_empty() { return "Attach a branch before removing a detached checkout" }
-    let .Some(count) = t.changes else { return "Cannot check worktree" }
-    if count != 0 { return "Worktree has changes" }
-    ""
-}
-
-// Keep the details view and the final removal check on the same Git status policy.
-fn local_files(path: str) -> Option<str> needs { std.sys.Process } {
-    let .Ok(out) = try git(path, ["status", "--porcelain=v1", "-z", "--no-renames",
-        "--ignored", "--untracked-files=normal"]) else { return .None }
-    if !ok(out) { return .None }
-    .Some(move out.stdout)
-}
-
-fn remove_tree(t: Tree) -> str needs { std.sys.Process } {
-    let blocked = removal_block(t)
-    if !blocked.is_empty() { return blocked }
-    // A confirmation applies only to the exact checkout shown in the picker.
-    let fresh = read_trees(t.repo)
-    for row in fresh {
-        if row.path != t.path || row.repo != t.repo || row.branch != t.branch || row.head != t.head || row.locked() || row.missing { continue }
-        let .Some(files) = local_files(row.path) else { return "Cannot check worktree" }
-        if !files.is_empty() { return "Blocked: changes, untracked or ignored files" }
-        let .Ok(out) = try git(row.repo, ["worktree", "remove", "--", row.path.clone()]) else {
-            return "Could not start Git"
-        }
-        if !ok(out) { return git_error(out) }
-        return ""
-    }
-    "Worktree changed. Refresh before removing"
-}
-
 fn disk_usage(path: str) -> str needs { std.sys.Process } {
     let cmd = std.sys.command("du")
     std.sys.arg(mut cmd, "-sh")

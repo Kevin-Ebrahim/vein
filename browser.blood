@@ -15,6 +15,7 @@ struct Browser {
     mode: Mode = .Browse,
     query: str = "",
     note: str = "",
+    receipt: str = "",
     launch: str = "",
     branch: str = "",
     details: Details = Details {},
@@ -93,7 +94,7 @@ fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action needs { std.sys.Proc
         b.mode = .Browse
         if code == 'y' && kind == terminal.KEY_PRESS {
             let t = b.trees[b.visible[b.cursor]]
-            b.note = remove_tree(t)
+            remove_checked(t, b.receipt) catch { err => b.note = err.message.clone() }
             if b.note.is_empty() {
                 b.note = "Removed checkout · kept ${t.branch}"
                 b.query = ""
@@ -161,8 +162,13 @@ fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action needs { std.sys.Proc
     }
     else if code == 's' { b.note = "Disk usage  ${disk_usage(b.trees[b.visible[b.cursor]].path)}" }
     else if code == 'd' {
-        b.note = removal_block(b.trees[b.visible[b.cursor]])
-        if b.note.is_empty() { b.mode = .Confirm }
+        let t = b.trees[b.visible[b.cursor]]
+        b.note = removal_block(t)
+        if !b.note.is_empty() { return .Redraw }
+        b.receipt = plan_removal(t) catch {
+            err => { b.note = err.message.clone(); return .Redraw },
+        }
+        b.mode = .Confirm
     }
     else if code == terminal.KEY_ENTER || code == 't' {
         if b.trees[b.visible[b.cursor]].missing { b.note = "Checkout is missing"; return .Redraw }

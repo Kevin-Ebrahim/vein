@@ -41,31 +41,27 @@ fn tracking(t: Tree) -> str needs { std.sys.Process } {
     "${fields[0]} · $state"
 }
 
-fn inspect_files(mut d: Details, mut t: Tree) needs { std.sys.Process } {
-    let .Some(data) = local_files(t.path) else {
+fn inspect_files(mut d: Details, mut t: Tree) needs { std.sys.Process, std.sys.Fs } {
+    let .Some(files) = local_files(t.path) else {
         d.add("Removal", removal_block(t))
         d.add("Changes", "Cannot read Git status")
         return
     }
-    let changes: Vec<str> = []
-    let ignored: Vec<str> = []
-    for entry in data.split("\0") {
-        if entry.starts_with("!! ") { ignored.push(entry[3..].clone()) }
-        else if !entry.is_empty() { changes.push(entry.clone()) }
+    t.changes = .Some(files.changed.len())
+    let removal = match try removal_receipt(t, !files.ignored.is_empty()) {
+        .Ok(_) => "No blockers found",
+        .Err(err) => err.message.clone(),
     }
-    t.changes = .Some(changes.len())
-    let block = removal_block(t)
-    if block.is_empty() && !ignored.is_empty() { block = "Ignored files present" }
-    d.add("Removal", if block.is_empty() { "No blockers found" } else { block })
+    d.add("Removal", removal)
     d.add("Changes", t.status())
-    for entry in changes { d.add("", entry) }
-    if !ignored.is_empty() {
-        d.add("Ignored", "${ignored.len()} protected")
-        for path in ignored { d.add("", path) }
+    for entry in files.changed { d.add("", "${entry.xy} ${entry.path}") }
+    if !files.ignored.is_empty() {
+        d.add("Ignored", "${files.ignored.len()} protected")
+        for path in files.ignored { d.add("", path) }
     }
 }
 
-fn inspect(mut selected: Tree) -> Details needs { std.sys.Process } {
+fn inspect(mut selected: Tree) -> Details needs { std.sys.Process, std.sys.Fs } {
     let d = Details {}
     let trees = read_trees(selected.repo)
     for row in trees {

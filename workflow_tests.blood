@@ -47,15 +47,16 @@ test "create and remove a linked checkout without losing local files or the bran
         let trees = scan(repo)
         assert trees.len() == 2
         assert trees[1].branch == "feat/nav" && trees[1].path == path
+        let receipt = plan_removal(trees[1])?
         let local = std.path.join(path, ".env")
         std.sys.write_text(local, "sample")?
-        assert !remove_tree(trees[1]).is_empty()
+        assert (try remove_checked(trees[1], receipt)).is_err()
         assert std.sys.Fs.exists(local)?
         std.sys.Fs.remove(local)?
         assert ok(git(repo, ["worktree", "lock", path.clone()])?)
-        assert !remove_tree(trees[1]).is_empty()
+        assert (try remove_checked(trees[1], receipt)).is_err()
         assert ok(git(repo, ["worktree", "unlock", path.clone()])?)
-        assert remove_tree(trees[1]).is_empty()
+        remove_checked(trees[1], receipt)?
         assert !std.sys.Fs.exists(path)?
         assert ok(git(repo, ["show-ref", "--verify", "refs/heads/feat/nav"])?)
         advance(repo)?

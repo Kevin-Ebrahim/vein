@@ -1,0 +1,64 @@
+namespace vein
+
+test "index flags cannot hide edits from removal" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-flags")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        let path = temp.join("work")?
+        assert create_tree(scan(repo)[0], "topic", path).is_empty()
+        let file = std.path.join(path, ".gitignore")
+        for flag in ["assume-unchanged", "skip-worktree"] {
+            assert ok(git(path, ["update-index", "--$flag", ".gitignore"])?)
+            std.sys.write_text(file, "local edits\n")?
+            let row = scan(repo)[1].clone()
+            assert row.changes == .Some(0)
+            assert (try plan_removal(row)).is_err()
+            assert std.sys.Fs.read_text(file)? == "local edits\n"
+            std.sys.write_text(file, ".env\n")?
+            assert ok(git(path, ["update-index", "--no-$flag", ".gitignore"])?)
+        }
+    }
+}
+
+test "clean status during a bisect does not permit removal" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-bisect")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        let path = temp.join("work")?
+        assert create_tree(scan(repo)[0], "topic", path).is_empty()
+        assert ok(git(path, ["bisect", "start", "--no-checkout"])?)
+        let row = scan(repo)[1].clone()
+        assert row.changes == .Some(0)
+        assert (try plan_removal(row)).is_err()
+        assert ok(git(path, ["bisect", "reset"])?)
+    }
+}
+
+test "an old confirmation cannot remove a recreated checkout of the same commit" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-confirm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        let path = temp.join("work")?
+        assert create_tree(scan(repo)[0], "topic", path).is_empty()
+        let t = scan(repo)[1].clone()
+        let receipt = plan_removal(t)?
+        assert ok(git(repo, ["worktree", "remove", path.clone()])?)
+        assert ok(git(repo, ["worktree", "add", path.clone(), "topic"])?)
+        let failure = try remove_checked(t, receipt)
+        assert failure is .Err(e) && e.code == "changed_checkout"
+        assert std.sys.Fs.exists(path)?
+        let new_receipt = plan_removal(t)?
+        advance(path)?
+        assert (try remove_checked(t, new_receipt)).is_err()
+        assert std.sys.Fs.exists(path)?
+    }
+}

@@ -1,0 +1,89 @@
+namespace vein
+
+fn removable(t: Tree) fails { Problem } {
+    if t.primary() { fail Problem { code: "primary", message: "Cannot remove the primary checkout" } }
+    if t.locked() { fail Problem { code: "locked", message: "Worktree is locked", hint: "Check who holds the lock before releasing it." } }
+    if t.missing { fail Problem { code: "missing", message: "Worktree is missing", hint: "Check the mount or repair the registration." } }
+    if t.branch.is_empty() { fail Problem { code: "detached", message: "Attach a branch before removing a detached checkout" } }
+    let .Some(count) = t.changes else { fail Problem { code: "unknown", message: "Cannot check worktree", hint: "Check Git status and refresh." } }
+    if count != 0 { fail Problem { code: "dirty", message: "Worktree has changes", hint: "Review changed and untracked files first." } }
+}
+
+fn removal_block(t: Tree) -> str {
+    removable(t) catch { err => return err.message.clone() }
+    ""
+}
+
+priv fn unchecked(path: str) -> Problem {
+    Problem { code: "unknown", message: "Cannot verify worktree safety", hint: "Check access and Git status, then retry.", path: path.clone() }
+}
+
+// A clean status can hide local edits to entries with index flags. Git also has
+// worktree-specific recovery state (including autostashes) outside the working tree.
+priv fn check_index(t: Tree) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let admin = git_path(t.path, "--absolute-git-dir")?
+    for marker in ["MERGE_HEAD", "MERGE_AUTOSTASH", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD",
+                   "rebase-apply", "rebase-merge", "sequencer", "BISECT_START", "index.lock"] {
+        let exists = std.sys.Fs.exists(std.path.join(admin, marker)) catch {
+            std.sys.IoError { .. } => fail unchecked(t.path),
+        }
+        if exists {
+            fail Problem { code: "operation", message: "Git operation in progress ($marker)", hint: "Finish the Git operation first.", path: t.path.clone() }
+        }
+    }
+    let .Some(data) = probe_text(t.path, ["ls-files", "--stage", "-v", "-z"]) else { fail unchecked(t.path) }
+    for entry in data.split("\0") {
+        if entry.is_empty() { continue }
+        if !entry.starts_with("H ") {
+            fail Problem { code: "index_flags", message: "Index flags may hide edits", hint: "Review git ls-files -v, including sparse and assume-unchanged entries.", path: t.path.clone() }
+        }
+        if entry.starts_with("H 160000 ") {
+            fail Problem { code: "submodules", message: "Checkout contains submodules", hint: "Review submodule state manually.", path: t.path.clone() }
+        }
+    }
+}
+
+// Best effort for visible Linux processes. Don't inspect command lines or environments.
+priv fn check_activity(path: str) needs { std.sys.Fs } fails { Problem } {
+    let entries = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => fail unchecked(path) }
+    let prefix = "$path/"
+    for entry in entries {
+        if (std.num.parse_u64(entry.name) ?? 0) == 0 { continue }
+        let .Ok(cwd) = try std.sys.Fs.read_link("/proc/${entry.name}/cwd") else { continue }
+        if cwd == path || cwd.starts_with(prefix) {
+            fail Problem { code: "in_use", message: "A process is working in this checkout", hint: "Leave the directory or stop its active workspace before removal.", path: path.clone() }
+        }
+    }
+}
+
+// A receipt is an accidental-stale-selection guard, not a credential. Include the
+// linked .git file's identity so recreating the same branch at the same path expires it.
+fn removal_receipt(t: Tree, ignored: bool) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    removable(t)?
+    if ignored { fail Problem { code: "ignored", message: "Ignored files present", hint: "Review the ignored paths in worktree details.", path: t.path.clone() } }
+    let link = std.sys.Fs.lstat(std.path.join(t.path, ".git")) catch { std.sys.IoError { .. } => fail unchecked(t.path) }
+    if !(link.kind is .File) || git_path(t.path, "--show-toplevel")? != t.path ||
+        git_path(t.path, "--git-common-dir")? != git_path(t.repo, "--git-common-dir")? {
+        fail checkout_changed(t.path)
+    }
+    check_index(t)?
+    check_activity(t.path)?
+    let key = "${t.repo}\0${t.path}\0${t.branch}\0${t.head}\0${link.dev}:${link.inode}:${link.changed.ns}"
+    let id = std.hash.xxh64(std.bytes.of_str(key), 0)
+    "remove-$id"
+}
+
+fn plan_removal(t: Tree) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let row = revalidate(t)?
+    let .Some(files) = local_files(row.path) else { fail unchecked(row.path) }
+    row.changes = .Some(files.changed.len())
+    removal_receipt(row, !files.ignored.is_empty())?
+}
+
+fn remove_checked(t: Tree, receipt: str) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let guard = writer(t.repo)?
+    defer std.sys.Fs.Lock.release(move guard)
+    if plan_removal(t)? != receipt { fail checkout_changed(t.path) }
+    let .Ok(out) = try git(t.repo, ["worktree", "remove", "--", t.path.clone()]) else { fail unchecked(t.path) }
+    if !ok(out) { fail Problem { code: "remove_failed", message: "Git refused to remove the checkout", hint: "Check git status and git worktree list.", path: t.path.clone() } }
+}

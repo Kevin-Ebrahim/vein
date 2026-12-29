@@ -1,0 +1,87 @@
+namespace vein
+
+// Callers branch on code. Messages and recovery advice may change without breaking scripts.
+@derive(std.Json)
+struct Problem {
+    code: str,
+    message: str,
+    hint: str = "",
+    path: str = "",
+}
+
+// Never treat lossy UTF-8, truncation or a timed out command as a successful read.
+fn probe_text(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let .Ok(out) = try std.sys.run_bytes(probe(dir, args), 0) else { return .None }
+    if out.status != .Code(0) || out.truncated || out.timed_out { return .None }
+    let .Ok(text) = try out.stdout.to_str() else { return .None }
+    .Some(move text)
+}
+
+// Git terminates rev-parse output with one LF. Whitespace may belong to the path.
+fn git_path(dir: str, flag: str) -> str needs { std.sys.Process } fails { Problem } {
+    if probe_text(dir, ["rev-parse", "--path-format=absolute", flag.clone()]) is .Some(s) {
+        if s.starts_with("/") && s.ends_with("\n") {
+            return s[..s.len()-1].clone()
+        }
+    }
+    fail Problem { code: "not_checkout", message: "Cannot resolve Git checkout", hint: "Use an accessible, non-bare Git worktree.", path: dir.clone() }
+}
+
+fn checkout_changed(path: str) -> Problem {
+    Problem { code: "changed_checkout", message: "Checkout changed since selection", hint: "Refresh before trying again.", path: path.clone() }
+}
+
+fn revalidate(t: Tree) -> Tree needs { std.sys.Process } fails { Problem } {
+    for row in read_trees(t.repo) {
+        if row.path == t.path && row.repo == t.repo && row.branch == t.branch && row.head == t.head {
+            return row.clone()
+        }
+    }
+    fail checkout_changed(t.path)
+}
+
+// Serialize cooperating Vein writers across all linked checkouts. The OS releases the
+// advisory lock on exit, including a crash. The sentinel itself is not a claim.
+fn writer(repo: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let common = git_path(repo, "--git-common-dir")?
+    let result = std.sys.Fs.try_lock_path(std.path.join(common, "vein")) catch {
+        std.sys.IoError { .. } => fail Problem { code: "lock_failed", message: "Cannot lock repository", hint: "Check Git directory permissions.", path: repo.clone() },
+    }
+    let .Some(lock) = move result else {
+        fail Problem { code: "busy", message: "Another Vein operation is running", hint: "Retry after it completes.", path: repo.clone() }
+    }
+    lock
+}
+
+@derive(std.Json)
+struct FileChange {
+    xy: str,
+    path: str,
+}
+
+@derive(std.Json)
+struct LocalFiles {
+    changed: Vec<FileChange> = [],
+    ignored: Vec<str> = [],
+}
+
+// Never trim names or split paths on whitespace. Without rename detection each
+// porcelain record carries exactly one path, including for newlines and tabs.
+fn local_files(path: str) -> Option<LocalFiles> needs { std.sys.Process } {
+    let data = probe_text(path, ["--git-dir=$path/.git", "--work-tree=$path",
+        "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+        "status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=none",
+        "--ignored", "--untracked-files=normal"])?
+    if !data.is_empty() && !data.ends_with("\0") { return .None }
+    let files = LocalFiles {}
+    for entry in data.split("\0") {
+        if entry.is_empty() { continue }
+        if entry.len() <= 3 || entry.byte(2) != 32 { return .None }
+        if entry.starts_with("!! ") {
+            files.ignored.push(entry[3..].clone())
+        } else {
+            files.changed.push(FileChange { xy: entry[..2].clone(), path: entry[3..].clone() })
+        }
+    }
+    .Some(move files)
+}
