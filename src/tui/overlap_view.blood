@@ -48,7 +48,7 @@ fn draw_shared(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
         if !compact {
             v.spacer(.Fill, .Fixed(1))
             v.row(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
-                v.text("   SHARED PATH", .{ width: .Fill, foreground: p.muted })
+                v.text("   PATH", .{ width: .Fill, foreground: p.muted })
                 v.text(" ALSO IN", .{ width: .Fixed(branch_width), foreground: p.muted })
                 if show_sources {
                     v.text(" HERE       THERE     ", .{ foreground: p.muted })
@@ -68,7 +68,7 @@ fn draw_shared(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
                         let hit = report.hits[i]
                         let name = if hit.peer_branch.is_empty() { "detached" } else { hit.peer_branch.clone() }
                         let owner = if hit.peer_owner.is_empty() { "" } else { " @${hit.peer_owner}" }
-                        v.text_untrusted(hit.path, .{ width: .Fill, cut: .Middle, bold: selected })
+                        v.text_untrusted(hit.label(), .{ width: .Fill, cut: .Middle, bold: selected })
                         v.text_untrusted(" $name$owner", .{ width: .Fixed(branch_width), foreground: p.owner, cut: .Middle })
                         if show_sources {
                             v.text(" ${touch_label(hit.ours)}", .{ width: .Fixed(11) })
@@ -85,7 +85,8 @@ fn draw_shared(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
         let context = "Checked local edits and committed changes"
         if cursor < report.hits.len() {
             let hit = report.hits[cursor]
-            context = if show_sources { short_path(b.home, hit.peer_path) } else {
+            context = if hit.kind == "file_directory" { "File/directory · ${hit.label()}" }
+                else if show_sources { short_path(b.home, hit.peer_path) } else {
                 "Here ${touch_label(hit.ours)} · there ${touch_label(hit.theirs)}"
             }
         } else if count > 0 {
