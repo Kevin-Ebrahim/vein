@@ -101,6 +101,8 @@ fn command(o: Options, op: str, operands: Vec<str>, home: str) -> Reply needs { 
     validate_args(o, op, operands)?
     match op {
         "list" => list_command(o, o.root(home, operands))?,
+        "ensure" => ensure_command(o, operands[0], home)?,
+        "setup" => setup_command(o, o.target(operands[0]))?,
         "path" => path_command(o, operands[0])?,
         "claim" | "release" | "remove" => mutate(o, op, o.target(operands[0]))?,
         "overlap" => overlap_command(o, operands)?,

@@ -1,0 +1,49 @@
+namespace vein
+
+@derive(Copy)
+enum Setup { NotRun, NotConfigured, Ready, Pending, Failed, CheckoutFailed }
+
+fn Setup.label(s: Setup) -> str {
+    match s {
+        .NotRun => "not_run",
+        .NotConfigured => "not_configured",
+        .Ready => "ready",
+        .Pending => "pending",
+        .Failed => "failed",
+        .CheckoutFailed => "checkout_failed",
+    }
+}
+
+fn Setup.issue(s: Setup, path: str) -> Option<Problem> {
+    match s {
+        .CheckoutFailed => .Some(Problem { code: "partial", message: "Git created a checkout but did not finish cleanly",
+            path: path.clone(), hint: "Review Git status and checkout hooks before using it." }),
+        .Failed | .Pending => .Some(Problem { code: "partial", message: "Worktree exists but local setup needs attention",
+            path: path.clone(), hint: "Check .worktreeinclude and t3-worktree-include, then run vein setup PATH with the same owner." }),
+        .NotRun | .Ready | .NotConfigured => .None,
+    }
+}
+
+// Only run the local opt-in helper. A retry on a reused checkout checks for
+// missing files but never changes the caller's existing environment.
+fn include_files(repo: str, path: str, preview: bool) -> Setup needs { std.sys.Process, std.sys.Fs } {
+    let .Ok(configured) = try std.sys.Fs.exists(std.path.join(repo, ".worktreeinclude")) else { return .Failed }
+    if !configured { return .NotConfigured }
+    let cmd = std.sys.command("env")
+    std.sys.arg(mut cmd, "T3CODE_PROJECT_ROOT=$repo")
+    std.sys.arg(mut cmd, "T3CODE_WORKTREE_PATH=$path")
+    std.sys.arg(mut cmd, "t3-worktree-include")
+    if preview { std.sys.arg(mut cmd, "--dry-run") }
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return .Failed }
+    if !ok(out) || out.stdout.contains("Skipping") { return .Failed }
+    if preview && !out.stdout.is_empty() { return .Pending }
+    .Ready
+}
+
+fn setup_existing(t: Tree, owner: str) -> Setup needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let guard = writer(t.repo)?
+    defer std.sys.Fs.Lock.release(move guard)
+    let row = revalidate(t)?
+    check_reuse(row, owner)?
+    include_files(row.repo, row.path, false)
+}

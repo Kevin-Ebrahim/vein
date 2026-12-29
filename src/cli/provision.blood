@@ -1,0 +1,45 @@
+namespace vein
+
+@derive(std.Json)
+struct Workspace {
+    action: str,
+    changed: bool,
+    dry_run: bool,
+    branch: str,
+    path: str,
+    head: str,
+    owner: str,
+    setup: str,
+}
+
+fn ensure_command(o: Options, branch: str, home: str) -> Reply needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let t = checkout(o.directory())?
+    let req = Request {
+        source: .Ensure, branch: branch.clone(), path: destination(home, t.name(), branch),
+        base: o.base.clone(), owner: o.owner.clone() ?? "",
+    }
+    let plan = provision(t, req, o.dry_run)?
+    let action = match plan.strategy { .Create => "create", .Attach => "attach", .Reuse => "reuse" }
+    let data = Workspace {
+        action: action.clone(), changed: !o.dry_run && !(plan.strategy is .Reuse), dry_run: o.dry_run,
+        branch: branch.clone(), path: plan.path.clone(), head: plan.head.clone(), owner: req.owner.clone(),
+        setup: plan.setup.label(),
+    }
+    let prefix = if o.dry_run { "Would " } else { "" }
+    let text = "$prefix$action ${display(branch)} · ${display(plan.path)}\n"
+    response("ensure", o.json, move data, text, plan.setup.issue(plan.path))
+}
+
+@derive(std.Json)
+struct SetupReport {
+    path: str,
+    setup: str,
+}
+
+fn setup_command(o: Options, path: str) -> Reply needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let t = checkout(path, true)?
+    let state = setup_existing(t, o.owner.clone() ?? "")?
+    let data = SetupReport { path: t.path.clone(), setup: state.label() }
+    let text = "Setup ${data.setup} · ${display(t.path)}\n"
+    response("setup", o.json, move data, text, state.issue(t.path))
+}

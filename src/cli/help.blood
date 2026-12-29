@@ -12,6 +12,11 @@ struct Guide {
 fn command_guide() -> Vec<Guide> {
     [
         Guide { name: "list", usage: "list [ROOT] [--fast]", summary: "List checkouts under ROOT or ~/Dev. --fast skips status and ancestry.", example: "vein list . --json" },
+        Guide { name: "ensure", usage: "ensure BRANCH [--from REV] [--owner ID] [--dry-run]",
+            summary: "Create, attach or reuse a worktree without resetting a branch. Check data.path and data.setup.",
+            example: "vein ensure feat/search --from main --owner job-7 --json", writes: true },
+        Guide { name: "setup", usage: "setup PATH [--owner ID]",
+            summary: "Retry local file setup without overwriting existing values.", example: "vein setup ../work --owner job-7 --json", writes: true },
         Guide { name: "path", usage: "path BRANCH", summary: "Print the registered path of a local branch.", example: "vein path feat/search" },
         Guide { name: "overlap", usage: "overlap [PATH...]", summary: "Find shared edits, or check planned repository-relative paths before editing.", example: "vein overlap src/ tests/ --json" },
         Guide { name: "claim", usage: "claim PATH --owner ID", summary: "Mark a linked checkout with a cooperative Git lock. Use a public task label.", example: "vein claim ../work --owner job-7 --json", writes: true },

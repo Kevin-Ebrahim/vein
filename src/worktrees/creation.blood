@@ -5,55 +5,150 @@ fn destination(home: str, repo: str, branch: str) -> str {
     std.path.join(std.path.join(std.path.join(home, "Dev/worktrees"), repo), leaf)
 }
 
-fn include_files(t: Tree, path: str) -> str needs { std.sys.Process, std.sys.Fs } {
-    if !(std.sys.Fs.exists(std.path.join(t.repo, ".worktreeinclude")) ?? false) { return "" }
-    let cmd = std.sys.command("env")
-    std.sys.arg(mut cmd, "T3CODE_PROJECT_ROOT=${t.repo}")
-    std.sys.arg(mut cmd, "T3CODE_WORKTREE_PATH=$path")
-    std.sys.arg(mut cmd, "t3-worktree-include")
-    if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
-        if ok(out) && !out.stdout.contains("Skipping") { return "" }
-    }
-    "Created, but check t3-worktree-include"
-}
+@derive(Copy)
+enum BranchSource { New, Existing, Ensure }
 
-fn git_error(out: std.sys.Output) -> str {
-    let message = out.stderr.trim()
-    if message.is_empty() { "Git command failed" } else { message }
+struct Request {
+    branch: str,
+    path: str,
+    source: BranchSource = .New,
+    base: Option<str> = .None,
+    owner: str = "",
 }
 
 @derive(Copy)
-enum BranchSource { New, Existing }
+enum Strategy { Create, Attach, Reuse }
 
-fn available_branches(repo: str) -> Option<Vec<str>> needs { std.sys.Process } {
-    // Have Git omit occupied branches without putting arbitrary checkout paths in a line protocol.
-    let .Ok(out) = try git(repo, ["for-each-ref", "--sort=refname",
-        "--format=%(if)%(worktreepath)%(then)%(else)%(refname:lstrip=2)%(end)", "refs/heads/"]) else { return .None }
-    if !ok(out) { return .None }
-    let names: Vec<str> = []
-    for name in out.stdout.lines() {
-        if !name.is_empty() && !name.contains("�") { names.push(name.clone()) }
-    }
-    .Some(move names)
+struct Provision {
+    strategy: Strategy,
+    path: str,
+    head: str,
+    setup: Setup = .NotRun,
 }
 
-fn create_tree(t: Tree, branch: str, path: str, source: BranchSource = .New) -> str needs { std.sys.Fs, std.sys.Process } {
-    if branch.is_empty() || branch.starts_with("-") || branch == "HEAD" {
-        return "Enter a new branch name, e.g. feat/search"
+fn available_branches(repo: str) -> Option<Vec<str>> needs { std.sys.Process } {
+    // Git omits occupied branches without putting checkout paths in a line protocol.
+    let data = probe_text(repo, ["for-each-ref", "--sort=refname",
+        "--format=%(if)%(worktreepath)%(then)%(else)%(refname:lstrip=2)%(end)", "refs/heads/"])?
+    .Some([name.clone() for name in data.lines() if !name.is_empty()])
+}
+
+fn check_reuse(t: Tree, owner: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    if t.primary() {
+        fail Problem { code: "primary", message: "Branch belongs to the primary checkout",
+            path: t.path.clone(), hint: "Choose a new branch for isolated work." }
     }
-    let .Ok(check) = try git(t.repo, ["check-ref-format", "refs/heads/$branch"]) else { return "Cannot check branch" }
-    if !ok(check) { return "Invalid branch name" }
-    if std.sys.Fs.exists(path) ?? true { return "Destination exists or is inaccessible" }
-    let args: Vec<str> = if source is .Existing {
-        let .Ok(ref) = try git(t.repo, ["show-ref", "--verify", "--quiet", "refs/heads/$branch"]) else { return "Cannot check branch" }
-        if !ok(ref) { return "Local branch no longer exists" }
-        ["worktree", "add", "--no-guess-remote", "--", path.clone(), branch.clone()]
-    } else {
-        ["worktree", "add", "-b", branch.clone(), "--", path.clone(), t.head.clone()]
+    if t.locked() && (owner.is_empty() || t.owner() != owner) { fail held(t) }
+    if !t.locked() && !owner.is_empty() {
+        fail Problem { code: "unclaimed", message: "Existing checkout has no owner",
+            path: t.path.clone(), hint: "Review it first, then use vein claim PATH --owner ID to take responsibility." }
     }
-    let .Ok(out) = try git(t.repo, args) else {
-        return "Could not start Git"
+    if t.missing { fail Problem { code: "missing", message: "Checkout is missing", path: t.path.clone() } }
+    let _ = linked_metadata(t)?
+}
+
+priv fn resolve_commit(dir: str, rev: str) -> str needs { std.sys.Process } fails { Problem } {
+    if !rev.is_empty() {
+        let data = probe_text(dir, ["rev-parse", "--verify", "--end-of-options", "$rev^{commit}"])
+        if data is .Some(id) { return id.trim() }
     }
-    if !ok(out) { return git_error(out) }
-    ""
+    fail Problem { code: "invalid_base", message: "Cannot resolve a commit",
+        hint: "Check the local branch or revision. Vein does not fetch." }
+}
+
+priv fn already_exists(path: str) -> Problem {
+    Problem { code: "destination_exists", message: "Destination exists or is inaccessible",
+        path: path.clone(), hint: "Check the existing checkout. Branch slashes become hyphens in directory names." }
+}
+
+fn plan_add(t: Tree, req: Request) -> Provision needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    if !req.owner.is_empty() { check_owner(req.owner)? }
+    let branch = req.branch
+    if branch.is_empty() || branch.starts_with("-") || branch == "HEAD" || branch == "@" ||
+        probe_text(t.repo, ["check-ref-format", "refs/heads/$branch"]).is_none() {
+        fail Problem { code: "invalid_branch", message: "Invalid branch name", hint: "Use a local branch name like feat/search." }
+    }
+    let trees = read_trees(t.repo)
+    if !trees.any({ row => row.path == t.path && row.branch == t.branch && row.head == t.head && !row.missing }) {
+        fail checkout_changed(t.path)
+    }
+    let base = if req.base is .Some(rev) { resolve_commit(t.path, rev)? } else { t.head.clone() }
+    let .Ok(check) = try git(t.repo, ["show-ref", "--verify", "--quiet", "refs/heads/$branch"]) else {
+        fail Problem { code: "git_failed", message: "Cannot check local branches" }
+    }
+    if check.status != .Code(0) && check.status != .Code(1) {
+        fail Problem { code: "git_failed", message: "Cannot read branch references" }
+    }
+    if !ok(check) {
+        if req.source is .Existing { fail Problem { code: "not_found", message: "Local branch no longer exists" } }
+        if t.unborn() && req.base.is_none() { fail Problem { code: "unborn", message: "Commit before creating a branch" } }
+    }
+    let head = if ok(check) { resolve_commit(t.repo, "refs/heads/$branch")? } else { base.clone() }
+    if ok(check) && req.base.is_some() && probe_text(t.repo, ["merge-base", "--is-ancestor", base.clone(), head.clone()]).is_none() {
+        fail Problem { code: "base_mismatch", message: "Existing branch does not contain the requested base",
+            hint: "Choose another branch or inspect the existing one. No branch was reset." }
+    }
+    for row in trees {
+        if row.branch != branch { continue }
+        if !(req.source is .Ensure) {
+            fail Problem { code: "occupied", message: "Branch already checked out", path: row.path.clone(),
+                hint: "Select that checkout or use another branch." }
+        }
+        check_reuse(row, req.owner)?
+        if row.head != head { fail checkout_changed(row.path) }
+        return Provision { strategy: .Reuse, path: row.path.clone(), head: move head }
+    }
+    if ok(check) && req.source is .New {
+        fail Problem { code: "branch_exists", message: "Branch exists. Press Esc then b to reopen it." }
+    }
+    if !req.path.starts_with("/") { fail Problem { code: "invalid_home", message: "HOME must be absolute" } }
+    if (std.sys.Fs.exists(req.path) ?? true) || trees.any({ row => row.path == req.path }) {
+        fail already_exists(req.path)
+    }
+    Provision { strategy: if ok(check) { .Attach } else { .Create }, path: req.path.clone(), head: move head }
+}
+
+fn provision(t: Tree, req: Request, preview: bool = false) -> Provision needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    if preview { return plan_add(t, req)? }
+    let guard = writer(t.repo)?
+    defer std.sys.Fs.Lock.release(move guard)
+    let plan = plan_add(t, req)?
+    if plan.strategy is .Reuse {
+        plan.setup = include_files(t.repo, plan.path, true)
+        return plan
+    }
+    let args: Vec<str> = ["worktree", "add", "--no-guess-remote"]
+    if !req.owner.is_empty() {
+        args.push("--lock")
+        args.push("--reason")
+        args.push("vein:${req.owner}")
+    }
+    if plan.strategy is .Create {
+        args.push("-b")
+        args.push(req.branch.clone())
+    }
+    args.push("--")
+    args.push(plan.path.clone())
+    args.push(if plan.strategy is .Create { plan.head.clone() } else { req.branch.clone() })
+
+    // Different repositories can share a basename and therefore a destination.
+    // Reserve an empty directory atomically even across separate Git writer locks.
+    let parent = std.path.parent(plan.path) ?? ""
+    if (try std.sys.Fs.make_dir_all(parent)).is_err() || (try std.sys.Fs.create_dir(plan.path)).is_err() {
+        fail already_exists(plan.path)
+    }
+    let result = try git(t.repo, args)
+    let complete = result is .Ok(out) && ok(out)
+    for row in read_trees(t.repo) {
+        if row.path != plan.path || row.branch != req.branch { continue }
+        if !complete || row.head != plan.head || row.owner() != req.owner || row.locked() != !req.owner.is_empty() {
+            plan.setup = .CheckoutFailed
+        } else {
+            let _ = linked_metadata(row)?
+            plan.setup = include_files(t.repo, row.path, false)
+        }
+        return plan
+    }
+    fail Problem { code: "add_failed", message: "Git did not create the expected worktree", path: plan.path.clone(),
+        hint: "Check git worktree list, branch state and destination before retrying." }
 }

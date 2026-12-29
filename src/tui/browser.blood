@@ -78,13 +78,14 @@ fn add_checkout(mut b: Browser, branch: str, source: BranchSource) needs { std.s
     if !b.home.starts_with("/") { b.note = "HOME must be absolute"; return }
     let t = b.trees[b.visible[b.cursor]]
     let path = destination(b.home, t.name(), branch)
-    b.note = create_tree(t, branch, path, source)
-    if b.note.is_empty() {
-        b.note = include_files(t, path)
-        b.mode = .Browse
-        b.query = ""
-        reload(mut b, path)
+    let req = Request { branch: branch.clone(), path: path.clone(), source: source }
+    let result = provision(t, req) catch {
+        err => { b.note = err.message.clone(); return },
     }
+    if result.setup.issue(result.path) is .Some(issue) { b.note = issue.message.clone() }
+    b.mode = .Browse
+    b.query = ""
+    reload(mut b, result.path)
 }
 
 fn navigate(mut cursor: u64, count: u64, code: u32) {

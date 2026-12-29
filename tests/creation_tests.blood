@@ -1,0 +1,53 @@
+namespace vein
+
+test "ensure previews without writing, creates once, refuses competing owners and reattaches at the original tip" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-ensure")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("my repo")?
+        init_repo(repo)?
+        let t = checkout(repo)?
+        let path = destination(temp.path(), t.name(), "feat/run")
+        let req = Request { source: .Ensure, branch: "feat/run", path: path.clone(), owner: "task-1", base: .Some("main") }
+        assert provision(t, req, true)?.strategy is .Create
+        assert !std.sys.Fs.exists(path)? && !std.sys.Fs.exists(std.path.join(repo, ".git/.vein.lock"))?
+        let created = provision(t, req)?
+        assert created.strategy is .Create && created.head == t.head && created.setup is .NotConfigured
+        let linked = checkout(path)?
+        assert linked.owner() == "task-1"
+        advance(path, "feature work")?
+        let again = provision(t, req)?
+        assert again.strategy is .Reuse && again.head != t.head
+        req.owner = "task-2"
+        assert (try provision(t, req)) is .Err(e) && e.code == "claimed" && e.path == path
+        let current = checkout(path)?
+        assert set_claim(current, "task-1", .Release)?
+        assert (try provision(t, req)) is .Err(e) && e.code == "unclaimed"
+        remove_checked(current, plan_removal(current)?)?
+        advance(repo)?
+        let primary = checkout(repo)?
+        assert (try provision(primary, req)) is .Err(e) && e.code == "base_mismatch"
+        req.base = .None
+        let reopened = provision(primary, req)?
+        assert reopened.strategy is .Attach && reopened.head == current.head && checkout(path)?.owner() == "task-2"
+    }
+}
+
+test "a flattened branch name collision cannot overwrite an existing destination" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-collision")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        let t = checkout(repo)?
+        let req = Request { source: .Ensure, branch: "feat/a-b", path: destination(temp.path(), t.name(), "feat/a-b") }
+        let original = provision(t, req)?
+        req.branch = "feat-a/b"
+        assert destination(temp.path(), t.name(), req.branch) == original.path
+        assert (try provision(t, req)) is .Err(e) && e.code == "destination_exists"
+        assert checkout(original.path)?.branch == "feat/a-b"
+        assert !ok(git(repo, ["show-ref", "--verify", "--quiet", "refs/heads/feat-a/b"])?)
+    }
+}
