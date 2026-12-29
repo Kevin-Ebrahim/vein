@@ -2,7 +2,7 @@ namespace vein
 
 fn removable(t: Tree) fails { Problem } {
     if t.primary() { fail Problem { code: "primary", message: "Cannot remove the primary checkout" } }
-    if t.locked() { fail Problem { code: "locked", message: "Worktree is locked", hint: "Check who holds the lock before releasing it." } }
+    if t.locked() { fail held(t) }
     if t.missing { fail Problem { code: "missing", message: "Worktree is missing", hint: "Check the mount or repair the registration." } }
     if t.branch.is_empty() { fail Problem { code: "detached", message: "Attach a branch before removing a detached checkout" } }
     if t.unborn() { fail Problem { code: "unborn", message: "Branch has no commit to keep", hint: "Commit before removing this checkout." } }
@@ -24,7 +24,8 @@ priv fn unchecked(path: str) -> Problem {
 priv fn check_index(t: Tree) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
     let admin = git_path(t.path, "--absolute-git-dir")?
     for marker in ["MERGE_HEAD", "MERGE_AUTOSTASH", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD",
-                   "rebase-apply", "rebase-merge", "sequencer", "BISECT_START", "index.lock"] {
+                   "rebase-apply", "rebase-merge", "sequencer", "BISECT_START", "index.lock",
+                   "NOTES_MERGE_WORKTREE", "NOTES_MERGE_REF", "NOTES_MERGE_PARTIAL"] {
         let exists = std.sys.Fs.exists(std.path.join(admin, marker)) catch {
             std.sys.IoError { .. } => fail unchecked(t.path),
         }
@@ -92,11 +93,7 @@ priv fn check_activity(path: str) needs { std.sys.Fs } fails { Problem } {
 fn removal_receipt(t: Tree, ignored: bool) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem } {
     removable(t)?
     if ignored { fail Problem { code: "ignored", message: "Ignored files present", hint: "Review the ignored paths in worktree details.", path: t.path.clone() } }
-    let link = std.sys.Fs.lstat(std.path.join(t.path, ".git")) catch { std.sys.IoError { .. } => fail unchecked(t.path) }
-    if !(link.kind is .File) || git_path(t.path, "--show-toplevel")? != t.path ||
-        git_path(t.path, "--git-common-dir")? != git_path(t.repo, "--git-common-dir")? {
-        fail checkout_changed(t.path)
-    }
+    let link = linked_metadata(t)?
     check_index(t)?
     check_activity(t.path)?
     let key = "${t.repo}\0${t.path}\0${t.branch}\0${t.head}\0${link.dev}:${link.inode}:${link.changed.ns}"

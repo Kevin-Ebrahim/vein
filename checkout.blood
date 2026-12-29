@@ -86,3 +86,36 @@ fn local_files(path: str) -> Option<LocalFiles> needs { std.sys.Process } {
     }
     .Some(move files)
 }
+
+fn checkout(dir: str, exact: bool = false) -> Tree needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let path = git_path(dir, "--show-toplevel")?
+    if exact && (std.sys.Fs.resolve(dir) ?? "") != path {
+        fail Problem { code: "not_root", message: "Expected an exact checkout root",
+            path: path.clone(), hint: "Review the full checkout path before continuing." }
+    }
+    for t in read_trees(path) {
+        if t.path == path && !t.missing {
+            if !t.primary() { let _ = linked_metadata(t)? }
+            return t.clone()
+        }
+    }
+    fail Problem { code: "unregistered", message: "Cannot verify Git registration", path: path.clone(),
+        hint: "Check git worktree list --porcelain in the primary checkout." }
+}
+
+// Both the worktree's .git file and its private Git directory must agree on this
+// location. In a repository with relative worktrees, gitdir is relative to admin.
+fn linked_metadata(t: Tree) -> std.sys.Stat needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let marker = std.path.join(t.path, ".git")
+    let .Ok(link) = try std.sys.Fs.lstat(marker) else { fail checkout_changed(t.path) }
+    if !(link.kind is .File) || git_path(t.path, "--show-toplevel")? != t.path ||
+        git_path(t.path, "--git-common-dir")? != git_path(t.repo, "--git-common-dir")? {
+        fail checkout_changed(t.path)
+    }
+    let admin = git_path(t.path, "--absolute-git-dir")?
+    let text = std.sys.Fs.read_text(std.path.join(admin, "gitdir")) ?? ""
+    let target = if text.ends_with("\n") { text[..text.len()-1].clone() } else { text.clone() }
+    let back = if target.starts_with("/") { target.clone() } else { std.path.join(admin, target) }
+    if (std.sys.Fs.resolve(back) ?? "") != marker { fail checkout_changed(t.path) }
+    link
+}
