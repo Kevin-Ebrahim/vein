@@ -1,0 +1,142 @@
+namespace vein
+
+@derive(Copy)
+enum Mode { Browse, Search }
+
+@derive(Copy)
+enum Msg { Redraw }
+
+struct Browser {
+    root: str,
+    trees: Vec<Tree>,
+    visible: Vec<u64> = [],
+    cursor: u64 = 0,
+    mode: Mode = .Browse,
+    query: str = "",
+    note: str = "",
+    launch: str = "",
+}
+
+fn filter(mut b: Browser, preferred: str) {
+    let needle = std.text.lower(b.query)
+    b.visible.clear()
+    b.cursor = 0
+    for i in 0..b.trees.len() {
+        let t = b.trees[i]
+        if needle.is_empty() || std.text.lower("${t.name()} ${t.label()} ${t.path}").contains(needle) {
+            if t.path == preferred { b.cursor = b.visible.len() }
+            b.visible.push(i)
+        }
+    }
+}
+
+fn backspace(mut s: str) {
+    if !s.is_empty() {
+        s = s[..s.floor_char_boundary(s.len() - 1)].clone()
+    }
+}
+
+fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action needs { std.sys.Process, std.sys.Fs } {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE || (mods != 0 && mods != terminal.MOD_SHIFT) { return .None }
+    b.note = ""
+    if b.mode is .Search {
+        if code == terminal.KEY_ENTER { b.mode = .Browse; return .Redraw }
+        if code == terminal.KEY_ESCAPE { b.mode = .Browse; b.query = "" }
+        else if code == terminal.KEY_BACKSPACE { backspace(mut b.query) }
+        else if code >= 32 && code <= 0x10ffff { b.query.push_scalar(code) }
+        filter(mut b, "")
+        return .Redraw
+    }
+    if code == 'q' { return .Quit }
+    if code == '/' { b.mode = .Search; return .Redraw }
+    if code == terminal.KEY_ESCAPE { b.query = ""; filter(mut b, ""); return .Redraw }
+    if code == 'r' {
+        let path = if b.visible.is_empty() { "" } else { b.trees[b.visible[b.cursor]].path.clone() }
+        b.trees = scan(b.root)
+        filter(mut b, path)
+        return .Redraw
+    }
+    if b.visible.is_empty() { return .Redraw }
+    if code == 'j' || code == terminal.KEY_DOWN {
+        if b.cursor + 1 < b.visible.len() { b.cursor += 1 }
+    } else if code == 'k' || code == terminal.KEY_UP {
+        if b.cursor > 0 { b.cursor -= 1 }
+    } else if code == 'g' { b.cursor = 0 }
+    else if code == 'G' { b.cursor = b.visible.len() - 1 }
+    else if code == terminal.KEY_ENTER || code == 't' {
+        if b.trees[b.visible[b.cursor]].missing { b.note = "Checkout is missing"; return .Redraw }
+        b.launch = if code == 't' { "shell" } else { "nvim" }
+        return .Quit
+    }
+    .Redraw
+}
+
+fn draw(b: Browser, mut v: tui.View<Msg>) {
+    let width = v.width()
+    let height = v.height().to_u64()
+    let accent = ui.tokens.PackedColor.hex(0xff718b)
+    let subtle = ui.tokens.PackedColor.hex(0x96a1b5)
+    let count = b.visible.len()
+    let position = if count == 0 { 0u64 } else { b.cursor + 1 }
+    let room = if height > 7 { height - 7 } else { 1u64 }
+    let start = if position > room { position - room } else { 0u64 }
+    let end = std.num.min(count, start + room)
+    let repo_width: u16 = std.num.min(25u16, width / 3)
+    let status_width: u16 = if width >= 68 { 22 } else { 12 }
+    v.col(.{ width: .Fill, height: .Fill, padding: .all(1) }) { mut v =>
+        v.row(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
+            v.text(" ◆ VEIN  ", .{ foreground: accent, bold: true })
+            v.text(display(b.root), .{ width: .Fill, foreground: subtle })
+            v.text("  $position / $count ", .{ bold: true })
+        }
+        v.spacer(.Fill, .Fixed(1))
+        v.col(.{ width: .Fill, height: .Fill, clip: true }) { mut v =>
+            if count == 0 {
+                v.text(if b.trees.is_empty() { " No Git worktrees found" } else { " No matching worktrees" }, .{ dim: true })
+            }
+            for i in start..end {
+                let t = b.trees[b.visible[i]]
+                let selected = i == b.cursor
+                let first = i == start || b.trees[b.visible[i-1]].repo != t.repo
+                let name = if first { display(t.name()) } else { "  └" }
+                let bg = if selected { ui.tokens.PackedColor.hex(0x352836) } else { ui.tokens.PackedColor.default() }
+                let ink = if selected { accent } else { ui.tokens.PackedColor.default() }
+                let state_color = if t.status == "clean" && !t.missing { ui.tokens.PackedColor.hex(0x7ac9a8) } else { ui.tokens.PackedColor.hex(0xeabe79) }
+                v.row(.{ width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
+                    v.text(if selected { " › " } else { "   " }, .{ foreground: accent, bold: true })
+                    v.text(name, .{ width: .Fixed(repo_width), foreground: ink, bold: first })
+                    v.text(" ${display(t.label())}", .{ width: .Fill, bold: selected, foreground: ink })
+                    v.text(" ${t.summary()}", .{ width: .Fixed(status_width), foreground: state_color })
+                }
+            }
+        }
+        v.spacer(.Fill, .Fixed(1))
+        let detail = if count == 0 { "" } else { display(b.trees[b.visible[b.cursor]].path) }
+        v.text(" $detail", .{ width: .Fill, height: .Fixed(1), foreground: subtle, cut: .Left })
+        if b.mode is .Search {
+            v.text(" / ${b.query}▏", .{ foreground: accent, width: .Fill })
+        } else if !b.note.is_empty() {
+            v.text(" ${display(b.note)}", .{ foreground: accent, width: .Fill })
+        } else if !b.query.is_empty() {
+            v.text(" /${b.query}    esc clear   ↵ nvim   t shell   q quit", .{ foreground: accent })
+        } else {
+            v.text(" ↑↓ move   / search   ↵ nvim   t shell   r refresh   q quit", .{ bold: true, width: .Fill })
+        }
+    }
+}
+
+fn browse(mut b: Browser) -> i32 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let config = tui.RunConfig { title: "Vein" }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    tui.run(
+        mut rt, mut b, config, wake, inbox,
+        { mut s, mut v => draw(s, mut v) },
+        { _, move _msg => .Redraw },
+        { mut s, ev, _ => handle(mut s, ev) },
+    )
+}
