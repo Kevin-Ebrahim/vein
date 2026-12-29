@@ -62,3 +62,32 @@ test "an old confirmation cannot remove a recreated checkout of the same commit"
         assert std.sys.Fs.exists(path)?
     }
 }
+
+test "removal detects nested Git history and unindexed case twins hidden by status" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-hidden")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        std.sys.Fs.create_dir(std.path.join(repo, "sub"))?
+        std.sys.write_text(std.path.join(repo, "sub/tracked"), "tracked")?
+        assert ok(git(repo, ["add", "sub/tracked"])?)
+        advance(repo)?
+        let path = temp.join("work")?
+        assert create_tree(scan(repo)[0], "topic", path).is_empty()
+        let row = scan(repo)[1].clone()
+        let receipt = plan_removal(row)?
+        assert ok(git(repo, ["config", "core.ignoreCase", "true"])?)
+        let twin = std.path.join(path, "sub/TRACKED")
+        std.sys.write_text(twin, "private")?
+        assert (try remove_checked(row, receipt)).is_err()
+        assert std.sys.Fs.read_text(twin)? == "private"
+        std.sys.Fs.remove(twin)?
+        let sub = std.path.join(path, "sub")
+        assert ok(git(sub, ["init", "-b", "private"])?)
+        advance(sub)?
+        assert (try remove_checked(row, receipt)).is_err()
+        assert ok(git(sub, ["show-ref", "--verify", "refs/heads/private"])?)
+    }
+}

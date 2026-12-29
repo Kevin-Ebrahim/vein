@@ -15,7 +15,7 @@ fn Details.add(mut d: Details, label: str, value: str) {
 }
 
 fn latest_commit(t: Tree) -> str needs { std.sys.Process } {
-    if t.head.is_empty() || t.head.replace("0", "").is_empty() { return "No commits yet" }
+    if t.unborn() { return "No commits yet" }
     let .Ok(out) = try git(t.repo, ["log", "-1", "--no-show-signature", "--format=%h · %cs · %s", t.head.clone(), "--"]) else { return "unavailable" }
     if !ok(out) { return "unavailable" }
     out.stdout.trim()

@@ -5,6 +5,7 @@ fn removable(t: Tree) fails { Problem } {
     if t.locked() { fail Problem { code: "locked", message: "Worktree is locked", hint: "Check who holds the lock before releasing it." } }
     if t.missing { fail Problem { code: "missing", message: "Worktree is missing", hint: "Check the mount or repair the registration." } }
     if t.branch.is_empty() { fail Problem { code: "detached", message: "Attach a branch before removing a detached checkout" } }
+    if t.unborn() { fail Problem { code: "unborn", message: "Branch has no commit to keep", hint: "Commit before removing this checkout." } }
     let .Some(count) = t.changes else { fail Problem { code: "unknown", message: "Cannot check worktree", hint: "Check Git status and refresh." } }
     if count != 0 { fail Problem { code: "dirty", message: "Worktree has changes", hint: "Review changed and untracked files first." } }
 }
@@ -32,6 +33,7 @@ priv fn check_index(t: Tree) needs { std.sys.Process, std.sys.Fs } fails { Probl
         }
     }
     let .Some(data) = probe_text(t.path, ["ls-files", "--stage", "-v", "-z"]) else { fail unchecked(t.path) }
+    let tracked: Set<str> = Set.new()
     for entry in data.split("\0") {
         if entry.is_empty() { continue }
         if !entry.starts_with("H ") {
@@ -39,6 +41,35 @@ priv fn check_index(t: Tree) needs { std.sys.Process, std.sys.Fs } fails { Probl
         }
         if entry.starts_with("H 160000 ") {
             fail Problem { code: "submodules", message: "Checkout contains submodules", hint: "Review submodule state manually.", path: t.path.clone() }
+        }
+        let tab = entry.find("\t") catch { std.NotFound => fail unchecked(t.path) }
+        let _ = tracked.insert(entry[tab+1..].clone())
+    }
+    check_unindexed(t.path, tracked)?
+}
+
+// A nested .git inside a tracked directory, or a second spelling of a file
+// under core.ignoreCase, can be absent even from status --ignored. Account for
+// every file before letting Git delete the directory. Never descend into links.
+priv fn check_unindexed(root: str, tracked: Set<str>) needs { std.sys.Fs } fails { Problem } {
+    let todo: Vec<str> = [""]
+    while !todo.is_empty() {
+        let rel = todo.pop() catch { std.NotFound => break }
+        let dir = std.path.join(root, rel)
+        let list = std.sys.Fs.list_lossless(dir) catch { std.sys.IoError { .. } => fail unchecked(dir) }
+        if !list.invalid.is_empty() { fail unchecked(dir) }
+        for entry in list.entries {
+            if rel.is_empty() && entry.name == ".git" { continue }
+            let name = std.path.join(rel, entry.name)
+            if entry.name == ".git" {
+                fail Problem { code: "nested_repo", message: "Nested Git checkout found",
+                    path: std.path.join(root, rel), hint: "Preserve the nested repository before removing its parent." }
+            }
+            if entry.kind is .Dir { todo.push(move name); continue }
+            if !tracked.contains(name) {
+                fail Problem { code: "unindexed", message: "Unindexed file hidden from Git status",
+                    path: std.path.join(root, name), hint: "Inspect the path and Git ignore settings." }
+            }
         }
     }
 }

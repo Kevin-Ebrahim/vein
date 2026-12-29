@@ -70,6 +70,7 @@ struct LocalFiles {
 fn local_files(path: str) -> Option<LocalFiles> needs { std.sys.Process } {
     let data = probe_text(path, ["--git-dir=$path/.git", "--work-tree=$path",
         "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+        "-c", "core.ignoreCase=false", "-c", "core.trustctime=true", "-c", "core.checkStat=default",
         "status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=none",
         "--ignored", "--untracked-files=normal"])?
     if !data.is_empty() && !data.ends_with("\0") { return .None }

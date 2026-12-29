@@ -77,6 +77,8 @@ test "only clean attached linked checkouts can enter confirmation" {
     let t = Tree { repo: "/main", path: "/main", changes: .Some(0), branch: "main" }
     assert !removal_block(t).is_empty()
     t.path = "/other"
+    assert !removal_block(t).is_empty()
+    t.head = "abc"
     assert removal_block(t).is_empty()
     t.lock = .Some("")
     assert !removal_block(t).is_empty()
