@@ -59,12 +59,12 @@ fn create_tree(t: Tree, branch: str, path: str, source: BranchSource = .New) -> 
 }
 
 fn removal_block(t: Tree) -> str {
-    if t.repo == t.path { return "Cannot remove the primary checkout" }
-    if t.locked { return "Worktree is locked" }
+    if t.primary() { return "Cannot remove the primary checkout" }
+    if t.locked() { return "Worktree is locked" }
     if t.missing { return "Worktree is missing" }
     if t.branch.is_empty() { return "Attach a branch before removing a detached checkout" }
-    if t.status == "unknown" { return "Cannot check worktree" }
-    if t.status != "clean" { return "Worktree has changes" }
+    let .Some(count) = t.changes else { return "Cannot check worktree" }
+    if count != 0 { return "Worktree has changes" }
     ""
 }
 
@@ -82,7 +82,7 @@ fn remove_tree(t: Tree) -> str needs { std.sys.Process } {
     // A confirmation applies only to the exact checkout shown in the picker.
     let fresh = read_trees(t.repo)
     for row in fresh {
-        if row.path != t.path || row.repo != t.repo || row.branch != t.branch || row.head != t.head || row.locked || row.missing { continue }
+        if row.path != t.path || row.repo != t.repo || row.branch != t.branch || row.head != t.head || row.locked() || row.missing { continue }
         let .Some(files) = local_files(row.path) else { return "Cannot check worktree" }
         if !files.is_empty() { return "Blocked: changes, untracked or ignored files" }
         let .Ok(out) = try git(row.repo, ["worktree", "remove", "--", row.path.clone()]) else {
@@ -110,16 +110,16 @@ test "worktree names use the local layout" {
 }
 
 test "only clean attached linked checkouts can enter confirmation" {
-    let t = Tree { repo: "/main", path: "/main", status: "clean", branch: "main" }
+    let t = Tree { repo: "/main", path: "/main", changes: .Some(0), branch: "main" }
     assert !removal_block(t).is_empty()
     t.path = "/other"
     assert removal_block(t).is_empty()
-    t.locked = true
+    t.lock = .Some("")
     assert !removal_block(t).is_empty()
-    t.locked = false
-    t.status = "unknown"
+    t.lock = .None
+    t.changes = .None
     assert !removal_block(t).is_empty()
-    t.status = "clean"
+    t.changes = .Some(0)
     t.branch = ""
     assert !removal_block(t).is_empty()
 }

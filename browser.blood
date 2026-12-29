@@ -222,12 +222,12 @@ fn draw(b: Browser, mut v: tui.View<Msg>) {
                     let name = if first { display(t.name()) } else if last { "  └" } else { "  ├" }
                     let bg = if selected { ui.tokens.PackedColor.hex(0x352836) } else { ui.tokens.PackedColor.default() }
                     let ink = if selected { accent } else { ui.tokens.PackedColor.default() }
-                    let state_color = if t.status == "clean" && !t.missing { ui.tokens.PackedColor.hex(0x7ac9a8) } else { ui.tokens.PackedColor.hex(0xeabe79) }
+                    let state_color = if t.changes == .Some(0) && !t.missing { ui.tokens.PackedColor.hex(0x7ac9a8) } else { ui.tokens.PackedColor.hex(0xeabe79) }
                     v.row(.{ width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
                         v.text(if selected { " › " } else { "   " }, .{ foreground: accent, bold: true })
                         v.text(name, .{ width: .Fixed(repo_width), foreground: ink, bold: first })
                         v.text(" ${display(t.label())}", .{ width: .Fill, bold: selected, foreground: ink })
-                        v.text(if width >= 68 { " ${t.summary()}" } else if t.locked { " locked" } else if t.missing { " missing" } else { " ${t.status}" }, .{ width: .Fixed(status_width), foreground: state_color })
+                        v.text(if width >= 68 { " ${t.summary()}" } else if t.locked() { " locked" } else if t.missing { " missing" } else { " ${t.status()}" }, .{ width: .Fixed(status_width), foreground: state_color })
                     }
                 }
             }

@@ -5,14 +5,27 @@ struct Tree {
     path: str,
     branch: str = "",
     head: str = "",
-    locked: bool = false,
+    lock: Option<str> = .None,
     missing: bool = false,
-    status: str = "unknown",
+    changes: Option<u64> = .None,
     behind: bool = false,
 }
 
 fn Tree.name(t: Tree) -> str {
     std.path.file_name(t.repo) ?? t.repo.clone()
+}
+
+fn Tree.primary(t: Tree) -> bool {
+    t.path == t.repo
+}
+
+fn Tree.locked(t: Tree) -> bool {
+    t.lock.is_some()
+}
+
+fn Tree.status(t: Tree) -> str {
+    let .Some(count) = t.changes else { return "unknown" }
+    if count == 0 { "clean" } else { "$count changed" }
 }
 
 fn Tree.label(t: Tree) -> str {
@@ -21,8 +34,8 @@ fn Tree.label(t: Tree) -> str {
 
 fn Tree.summary(t: Tree) -> str {
     if t.missing { return "missing" }
-    let suffix = if t.locked { " · locked" } else if t.behind { " · behind" } else { "" }
-    "${t.status}$suffix"
+    let suffix = if t.locked() { " · locked" } else if t.behind { " · behind" } else { "" }
+    "${t.status()}$suffix"
 }
 
 fn git(dir: str, words: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
@@ -51,7 +64,8 @@ fn parse_trees(data: str) -> Vec<Tree> {
         for field in fields {
             if field.starts_with("HEAD ") { t.head = field[5..].clone() }
             if field.starts_with("branch refs/heads/") { t.branch = field[18..].clone() }
-            if field.starts_with("locked") { t.locked = true }
+            if field == "locked" { t.lock = .Some("") }
+            if field.starts_with("locked ") { t.lock = .Some(field[7..].clone()) }
             if field.starts_with("prunable") { t.missing = true }
         }
         trees.push(move t)
@@ -65,14 +79,10 @@ fn read_trees(dir: str) -> Vec<Tree> needs { std.sys.Process } {
     parse_trees(out.stdout)
 }
 
-fn change_count(count: u64) -> str {
-    if count == 0 { "clean" } else { "$count changed" }
-}
-
-fn changes(dir: str) -> str needs { std.sys.Process } {
-    let .Ok(out) = try git(dir, ["status", "--porcelain=v1", "--no-renames", "--untracked-files=normal"]) else { return "unknown" }
-    if !ok(out) { return "unknown" }
-    change_count(out.stdout.lines().len())
+fn changes(dir: str) -> Option<u64> needs { std.sys.Process } {
+    let .Ok(out) = try git(dir, ["status", "--porcelain=v1", "--no-renames", "--untracked-files=normal"]) else { return .None }
+    if !ok(out) { return .None }
+    .Some(out.stdout.lines().len())
 }
 
 fn discover(root: str, depth: u64, mut dirs: Vec<str>) needs { std.sys.Fs } {
@@ -107,7 +117,7 @@ fn scan(root: str) -> Vec<Tree> needs { std.sys.Process, std.sys.Fs } {
         for t in entries {
             let row = t.clone()
             if !row.missing {
-                row.status = changes(row.path)
+                row.changes = changes(row.path)
                 row.behind = behind_primary(row, entries[0])
             }
             trees.push(move row)
@@ -123,7 +133,7 @@ test "porcelain keeps paths intact and recognises detached, locked and stale ent
     assert ts[0].branch == "main"
     assert ts[1].repo == "/dev/my repo"
     assert ts[1].path == "/two\nlines "
-    assert ts[1].locked && ts[1].label() == "detached"
+    assert ts[1].lock == .Some("reason") && ts[1].label() == "detached"
     assert ts[2].missing
 }
 

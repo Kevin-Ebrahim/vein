@@ -53,11 +53,11 @@ fn inspect_files(mut d: Details, mut t: Tree) needs { std.sys.Process } {
         if entry.starts_with("!! ") { ignored.push(entry[3..].clone()) }
         else if !entry.is_empty() { changes.push(entry.clone()) }
     }
-    t.status = change_count(changes.len())
+    t.changes = .Some(changes.len())
     let block = removal_block(t)
     if block.is_empty() && !ignored.is_empty() { block = "Ignored files present" }
     d.add("Removal", if block.is_empty() { "No blockers found" } else { block })
-    d.add("Changes", t.status)
+    d.add("Changes", t.status())
     for entry in changes { d.add("", entry) }
     if !ignored.is_empty() {
         d.add("Ignored", "${ignored.len()} protected")
@@ -83,7 +83,7 @@ fn inspect(mut selected: Tree) -> Details needs { std.sys.Process } {
         inspect_files(mut d, mut selected)
         return d
     }
-    selected.status = "unknown"
+    selected.changes = .None
     selected.behind = false
     d.add("Checkout", "Unavailable or changed. Refresh the list.")
     d
