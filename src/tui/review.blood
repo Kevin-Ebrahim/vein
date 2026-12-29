@@ -51,14 +51,15 @@ fn review_key(mut b: Browser, code: u32) -> tui.Action needs { std.sys.Process, 
 }
 
 fn review_title(b: Browser, compact: bool) -> str {
-    if compact { return "Cleanup" }
+    let filter = if b.query.is_empty() { "" } else { " · / ${b.query}" }
+    if compact { return "Cleanup$filter" }
     let n = b.review.candidates
     let noun = if n == 1 { "candidate" } else { "candidates" }
     let total = b.visible.len()
     let blocked = if total >= n { total - n } else { 0u64 }
     let suffix = if !b.pending.is_empty() { " · ${b.pending.len()} checking" }
         else if blocked > 0 { " · $blocked blocked" } else { "" }
-    "Cleanup · $n $noun$suffix"
+    "Cleanup$filter · $n $noun$suffix"
 }
 
 fn review_reason(row: ReviewRow, narrow: bool) -> str {

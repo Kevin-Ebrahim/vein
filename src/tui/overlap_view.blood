@@ -75,9 +75,11 @@ fn draw_shared(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
                         let hit = report.hits[i]
                         v.text_untrusted(hit.label(), .{ width: .Fill, cut: .Middle, bold: selected })
                         if report.all {
-                            v.text_untrusted(" ${hit.side(true)}", .{ width: .Fixed(branch_width), foreground: p.owner, cut: .Middle })
+                            let left = if width < 65 && !hit.local_owner.is_empty() { "@${hit.local_owner}" } else { hit.side(true) }
+                            v.text_untrusted(" $left", .{ width: .Fixed(branch_width), foreground: p.owner, cut: .Middle })
                         }
-                        v.text_untrusted(" ${hit.side(false)}", .{ width: .Fixed(branch_width), foreground: p.owner, cut: .Middle })
+                        let right = if report.all && width < 65 && !hit.peer_owner.is_empty() { "@${hit.peer_owner}" } else { hit.side(false) }
+                        v.text_untrusted(" $right", .{ width: .Fixed(branch_width), foreground: p.owner, cut: .Middle })
                         if show_sources {
                             v.text(" ${touch_label(hit.ours)}", .{ width: .Fixed(11) })
                             v.text(" ${touch_label(hit.theirs)}", .{ width: .Fixed(11) })
