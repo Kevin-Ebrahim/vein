@@ -39,3 +39,53 @@ test "a coordinator can see sibling conflicts once from a clean primary" {
         assert report.skipped.len() == 1 && report.skipped[0].path == c
     }
 }
+
+test "offline reservations still meet live edits and commits in both pair orders" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-pairs")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("main")?
+        let a = temp.join("a")?
+        let middle = temp.join("m")?
+        let z = temp.join("z")?
+        init_repo(root)?
+        let primary = checkout(root)?
+        assert create_tree(primary, "first", a).is_empty()
+        assert create_tree(primary, "last", z).is_empty()
+        let _ = provision(primary, Request { branch: "middle", path: middle.clone(), owner: "agent", reserve: ["src/"] })?
+        std.sys.Fs.create_dir(temp.join("a/src")?)?
+        std.sys.Fs.create_dir(temp.join("z/src")?)?
+        std.sys.write_text(temp.join("a/src/first")?, "committed")?
+        assert ok(git(a, ["add", "src/first"])?)
+        advance(a)?
+        std.sys.write_text(temp.join("a/src/first")?, "pending")?
+        std.sys.write_text(temp.join("z/src/last")?, "untracked")?
+        std.sys.Fs.remove_tree(middle)?
+        let offline = overlap_all(primary, [])
+        assert offline.checked == 3 && offline.skipped.len() == 1 && offline.skipped[0].path == middle
+        assert offline.skipped[0].reason == "missing"
+        assert offline.hits.len() == 2
+        let first = offline.hits[0]
+        let last = offline.hits[1]
+        assert first.peer_owner == "agent" && first.theirs.scope == "src" && first.local_path == "src/first"
+        assert first.ours.working && first.ours.committed && !first.theirs.working
+        assert last.local_owner == "agent" && last.ours.scope == "src" && last.path == "src/last"
+        assert last.theirs.working && !last.theirs.committed && !last.ours.working
+        let scoped = overlap_all(primary, ["src/first"])
+        assert scoped.hits.len() == 1 && scoped.hits[0].ours.committed && scoped.hits[0].ours.working
+        assert overlap_all(primary, ["src"]).hits.len() == 2
+        assert overlap_all(primary, ["other"]).hits.is_empty()
+        let selected = overlap(checkout(a)?, [])
+        assert selected.hits.len() == 1 && selected.hits[0].theirs.reserved
+        assert selected.hits[0].ours.committed && selected.hits[0].ours.working
+
+        // A replacement at the same path cannot supply working-tree evidence.
+        init_repo(middle)?
+        std.sys.Fs.create_dir(temp.join("m/src")?)?
+        std.sys.write_text(temp.join("m/src/first")?, "unrelated")?
+        let stale = overlap_all(primary, ["src"])
+        assert stale.checked == 3 && stale.skipped.len() == 1 && stale.skipped[0].reason == "changed_checkout"
+        assert stale.hits.len() == 2 && stale.hits[0].theirs.reserved && !stale.hits[0].theirs.working
+    }
+}

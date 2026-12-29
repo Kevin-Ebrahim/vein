@@ -42,10 +42,11 @@ fn overlap(selected: Tree, paths: Vec<str>) -> OverlapReport needs { std.sys.Pro
     let trees = comparison_rows(selected, paths, mut report)
     if trees.len() < 2 { return report }
     let here = read_overlap(selected, paths)
-    if !here.issue.is_empty() { report.skip(selected.path, here.issue); return report }
+    if !here.issue.is_empty() { report.skip(selected.path, here.issue) }
     for row in trees {
         if row.path == selected.path { continue }
         let peer = read_overlap(row, paths)
+        if !peer.issue.is_empty() { report.skip(row.path, peer.issue) }
         let first = report.hits.len()
         compare_peer(mut report, here, peer)
         if !paths.is_empty() { planned_paths(mut report, here, peer, paths, first) }
@@ -65,16 +66,14 @@ fn overlap_all(selected: Tree, paths: Vec<str>) -> OverlapReport needs { std.tas
     let parts = std.tasks.for_n_bounded(reads.len(), 4) { i =>
         let part = OverlapReport { all: true }
         let local = reads[i]
-        if !local.issue.is_empty() {
-            part.skip(local.tree.path, local.issue)
-        } else {
-            for j in i+1..reads.len() {
-                if std.tasks.scope_cancelled() { break }
-                if !reads[j].issue.is_empty() { continue }
-                let n = part.skipped.len()
-                compare_peer(mut part, local, reads[j])
-                if n < part.skipped.len() { part.skipped[n].compared_with = local.tree.path.clone() }
-            }
+        // Count each unavailable checkout once. Its Git lock and registered
+        // commit can still establish overlap with any of its siblings.
+        if !local.issue.is_empty() { part.skip(local.tree.path, local.issue) }
+        for j in i+1..reads.len() {
+            if std.tasks.scope_cancelled() { break }
+            let n = part.skipped.len()
+            compare_peer(mut part, local, reads[j])
+            if n < part.skipped.len() { part.skipped[n].compared_with = local.tree.path.clone() }
         }
         part
     }

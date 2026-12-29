@@ -170,18 +170,28 @@ struct OverlapRead {
 
 fn read_overlap(t: Tree, paths: Vec<str>) -> OverlapRead needs { std.sys.Process, std.sys.Fs } {
     let read = OverlapRead { tree: t.clone(), claim: t.claim() }
-    if (try t.require_present()) is .Err(issue) { read.issue = issue.code.clone(); return read }
-    let .Some(scope) = overlap_scope(t.path, paths) else { read.issue = "path_unavailable"; return read }
-    let .Some(work) = working_paths(t, scope.paths) else { read.issue = "status_unavailable"; return read }
+    if (try t.require_present()) is .Err(issue) {
+        read.issue = issue.code.clone()
+    } else if overlap_scope(t.path, paths) is .Some(scope) {
+        read.scope = move scope
+        if working_paths(t, read.scope.paths) is .Some(work) {
+            read.working = move work
+        } else { read.issue = "status_unavailable" }
+    } else { read.issue = "path_unavailable" }
+
+    // Offline and replaced checkouts can supply only registry data. Keep the
+    // literal Git filters without inspecting anything at the untrusted path.
+    if read.scope.paths.is_empty() && !paths.is_empty() {
+        read.scope.paths = paths.clone()
+        for path in paths { let _ = read.scope.requested.insert(std.path.normalize(path)) }
+    }
     // A blocking file can widen Git's pathspec. Only the original requests
     // determine which declared scopes are relevant to this comparison.
-    if !scope.requested.is_empty() {
+    if !read.scope.requested.is_empty() {
         read.claim.reserved.retain { name =>
-            scope.requested.items_view().any({ path => scopes_intersect(name, path) })
+            read.scope.requested.items_view().any({ path => scopes_intersect(name, path) })
         }
     }
-    read.scope = move scope
-    read.working = move work
     read
 }
 
@@ -250,35 +260,39 @@ fn reserved_edits(mut report: OverlapReport, here: OverlapRead, peer: OverlapRea
 }
 
 fn compare_peer(mut report: OverlapReport, here: OverlapRead, peer: OverlapRead) needs { std.sys.Process, std.sys.Fs } {
-    if !peer.issue.is_empty() { report.skip(peer.tree.path, peer.issue); return }
-    let .Some(other_commits) = committed_paths(peer.tree, here.tree, peer.scope.paths) else {
-        report.skip(peer.tree.path, "history_unavailable")
+    let live = here.issue.is_empty() && peer.issue.is_empty()
+    // Both diffs run in the verified primary checkout using the registered
+    // commit IDs. A failed history read does not invalidate live path evidence.
+    let other_commits = committed_paths(peer.tree, here.tree, peer.scope.paths)
+    let other_known = other_commits.is_some()
+    let theirs = touches(peer.scope, peer.working, other_commits ?? Set.new())
+    if theirs.is_empty() && peer.claim.reserved.is_empty() {
+        if live {
+            if other_known { report.checked += 1 }
+            else { report.skip(peer.tree.path, "history_unavailable") }
+        }
         return
     }
-    let theirs = touches(peer.scope, peer.working, other_commits)
-    if theirs.is_empty() && peer.claim.reserved.is_empty() { report.checked += 1; return }
     let touched = theirs.keys()
     touched.sort()
     let filtered = !here.scope.paths.is_empty()
-    // Limit our diff to the peer's paths for small sets, including ancestors
-    // which may be files on this side of the comparison.
-    let focused = !filtered && here.tree.head != peer.tree.head && touched.len() <= 64 && peer.claim.reserved.is_empty()
-    let .Some(focus) = overlap_scope(here.tree.path, if focused { touched } else { [] }) else {
-        report.skip(peer.tree.path, "path_unavailable")
-        return
-    }
-    let .Some(commits) = committed_paths(here.tree, peer.tree, if focused { focus.paths } else { here.scope.paths }) else {
-        report.skip(peer.tree.path, "history_unavailable")
-        return
-    }
-    let ours = touches(here.scope, here.working, commits)
+    // Never resolve filesystem prefixes or file/directory conflicts against
+    // a path that has gone missing or now belongs to another repository.
+    let focused = live && !filtered && here.tree.head != peer.tree.head && touched.len() <= 64 && peer.claim.reserved.is_empty()
+    let focus: Option<OverlapScope> = if focused { overlap_scope(here.tree.path, touched) } else { .None }
+    let commits = if focus is .Some(scope) { committed_paths(here.tree, peer.tree, scope.paths) }
+        else { committed_paths(here.tree, peer.tree, here.scope.paths) }
+    let history_known = other_known && commits.is_some()
+    let ours = touches(here.scope, here.working, commits ?? Set.new())
     let pairs: Map<str, Vec<str>> = Map.new()
-    if file_collisions(mut pairs, ours, theirs, here.tree.path, peer.tree.path, false).is_none() ||
-       file_collisions(mut pairs, theirs, ours, peer.tree.path, here.tree.path, true).is_none() {
-        report.skip(peer.tree.path, "path_unavailable")
-        return
+    if live {
+        if (focused && focus.is_none()) ||
+           file_collisions(mut pairs, ours, theirs, here.tree.path, peer.tree.path, false).is_none() ||
+           file_collisions(mut pairs, theirs, ours, peer.tree.path, here.tree.path, true).is_none() {
+            report.skip(peer.tree.path, "path_unavailable")
+        } else if !history_known { report.skip(peer.tree.path, "history_unavailable") }
+        else { report.checked += 1 }
     }
-    report.checked += 1
     let first = report.hits.len()
     for path in touched {
         let .Some(their_touch) = theirs.lookup(path) else { continue }
