@@ -51,7 +51,13 @@ fn narrow(mut picker: Picker) {
     picker.matches.clear()
     picker.cursor = 0
     for i in 0..picker.items.len() {
-        if matches_all(terms, picker.items[i].label) { picker.matches.push(i) }
+        let item = picker.items[i]
+        if !item.key.is_empty() && item.key == picker.query {
+            picker.matches = [i]
+            return
+        }
+        let alias = if item.code == terminal.KEY_ENTER { "nvim editor" } else { "" }
+        if matches_all(terms, "${item.label} $alias") { picker.matches.push(i) }
     }
 }
 

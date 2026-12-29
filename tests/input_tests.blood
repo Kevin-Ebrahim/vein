@@ -1,0 +1,41 @@
+namespace vein
+
+test "filtered paths stay visible, paste matches the displayed path and Ctrl-U clears it" {
+    provide { std.sys.Host } {
+        let b = Browser { root: "/home/a/Dev", home: "/home/a", trees: [
+            Tree { repo: "/home/a/Dev/billing/api", path: "/home/a/Dev/billing/api", branch: "fix/retry" },
+            Tree { repo: "/home/a/Dev/stock/api", path: "/home/a/Dev/stock/api", branch: "fix/retry" },
+        ] }
+        filter(mut b, "")
+        press(mut b, '/')
+        let _ = paste(mut b, .{ off: 2, len: 15 }, std.bytes.of_str("xx~/Dev/stock/api"))
+        assert b.visible.len() == 1 && b.selected_path() == "/home/a/Dev/stock/api"
+        let _ = handle(mut b, .Key { code: 'u', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert b.query.is_empty() && b.visible.len() == 2
+        for c in "retry".chars() { press(mut b, c) }
+        let app = tui.TestApp.new_mono<Msg>(44, 10)
+        app.draw { mut v => draw(b, mut v) }
+        assert app.contains("~/Dev/stock/api")
+        press(mut b, terminal.KEY_UP)
+        app.draw { mut v => draw(b, mut v) }
+        assert app.contains("~/Dev/billing/api")
+    }
+}
+
+test "the action picker recognizes shortcut keys and the editor executable" {
+    let p = action_picker(true)
+    pick_key(mut p, 't')
+    assert p.matches.len() == 1 && p.items[p.matches[0]].code == 't'
+    p.query = "nvim"
+    narrow(mut p)
+    assert p.matches.len() == 1 && p.items[p.matches[0]].code == terminal.KEY_ENTER
+}
+
+test "pasted keys never execute actions or confirm removal" {
+    let b = Browser { root: "/dev", trees: [], mode: .Confirm }
+    let _ = paste(mut b, .{ off: 0, len: 1 }, std.bytes.of_str("y"))
+    assert b.mode is .Confirm
+    b.mode = .New
+    let _ = paste(mut b, .{ off: 0, len: 4 }, std.bytes.of_str("a\ny\n"))
+    assert b.branch.is_empty() && b.mode is .New
+}

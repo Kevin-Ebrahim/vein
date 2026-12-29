@@ -56,7 +56,7 @@ fn filter(mut b: Browser, preferred: str) {
         if !b.query.is_empty() {
             let owner = t.owner()
             let tag = if owner.is_empty() { "" } else { "@$owner" }
-            if !matches_all(terms, "${t.name()} ${t.label()} ${t.path} $tag") { continue }
+            if !matches_all(terms, "${t.name()} ${t.label()} ${t.path} ${short_path(b.home, t.path)} $tag") { continue }
         }
         if t.path == preferred { b.cursor = b.visible.len() }
         b.visible.push(i)
@@ -189,10 +189,40 @@ fn browse_key(mut b: Browser, code: u32) -> tui.Action needs { std.sys.Process, 
     .Redraw
 }
 
+// Paste is text only. Never dispatch it as shortcuts or confirmation keys.
+fn input_text(mut b: Browser, text: str, clear: bool) -> tui.Action {
+    if b.mode is .Search {
+        let path = b.selected_path()
+        if clear { b.query = "" }
+        b.query.push(text)
+        filter(mut b, path)
+    } else if b.mode is .New {
+        if clear { b.branch = "" }
+        b.branch.push(text)
+    } else if b.mode is .Help || b.mode is .Existing {
+        if clear { b.picker.query = "" }
+        b.picker.query.push(text)
+        narrow(mut b.picker)
+    } else { return .None }
+    b.note = ""
+    .Redraw
+}
+
+fn paste(mut b: Browser, span: std.bytes.Span, rx: [u8]) -> tui.Action {
+    let start = span.off.to_u64()
+    let end = start + span.len.to_u64()
+    if end > rx.len() { return .None }
+    let .Ok(value) = try std.text.from_utf8_slice(rx[start..end]) else { return .None }
+    let text = value.trim_end()
+    if terminal.has_term_hazard(text) { return .None }
+    input_text(mut b, text, false)
+}
+
 fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action needs { std.sys.Process, std.sys.Fs } {
     let .Key { code, mods, kind, .. } = ev else { return .None }
     if kind == terminal.KEY_RELEASE { return .None }
     if mods == terminal.MOD_CTRL && code == 'c' { return .Quit }
+    if mods == terminal.MOD_CTRL && code == 'u' { return input_text(mut b, "", true) }
     if mods != 0 && mods != terminal.MOD_SHIFT { return .None }
     b.note = ""
     if b.reading is .Some(.Size) {
@@ -307,7 +337,8 @@ fn browse(mut b: Browser) -> i32 needs { std.tasks.Tasks, terminal.TermWakeSys, 
             mut rt, mut b, config, wake, inbox,
             { mut s, mut v => draw(s, mut v) },
             { mut s, move msg => apply_update(mut s, move msg) },
-            { mut s, ev, _ =>
+            { mut s, ev, rx =>
+                if ev is .Paste { span } { return paste(mut s, span, rx) }
                 let generation = s.generation
                 let read_id = s.read_id
                 let action = handle(mut s, ev)

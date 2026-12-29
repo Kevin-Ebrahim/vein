@@ -37,11 +37,13 @@ fn room_for(height: u64, overhead: u64) -> u64 {
     if height > overhead { height - overhead } else { 1 }
 }
 
-fn heading(mut v: tui.View<Msg>, p: Ink, title: str, count: u64, cursor: u64, failures: u64 = 0) {
+fn heading(mut v: tui.View<Msg>, p: Ink, title: str, count: u64, cursor: u64, failures: u64 = 0, editing: bool = false) {
     let position = if count == 0 { 0u64 } else { cursor + 1 }
     v.row(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
         v.text(" ◆ vein  ", .{ foreground: p.accent, bold: true })
-        v.text_untrusted(title, .{ width: .Fill, foreground: p.muted, cut: .Middle })
+        if editing {
+            v.text_untrusted("/ $title▏", .{ width: .Fill, foreground: p.accent, cut: .Left, bold: true })
+        } else { v.text_untrusted(title, .{ width: .Fill, foreground: p.muted, cut: .Middle }) }
         if failures > 0 { v.text(" partial ($failures)", .{ foreground: p.warning, bold: true }) }
         v.text("  $position / $count ", .{ foreground: p.muted })
     }
@@ -166,12 +168,16 @@ fn draw_footer(b: Browser, p: Ink, mut v: tui.View<Msg>) {
     let width = v.width()
     if b.mode is .Confirm || b.mode is .New { draw_prompt(b, p, mut v); return }
     let path = short_path(b.home, b.selected_path())
+    v.text_untrusted(" $path", .{ width: .Fill, foreground: p.muted, cut: .Middle })
     if b.mode is .Search {
-        v.text_untrusted(" / ${b.query}▏", .{ width: .Fill, foreground: p.accent, bold: true, cut: .Left })
-        v.text(" ↑↓ select   Enter apply   Esc cancel", .{ foreground: p.muted })
+        v.row(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
+            hint(mut v, p, "↑↓", "select")
+            hint(mut v, p, "Enter", "apply")
+            if width >= 52 { hint(mut v, p, "Ctrl-U", "clear") }
+            hint(mut v, p, "Esc", "cancel")
+        }
         return
     }
-    v.text_untrusted(" $path", .{ width: .Fill, foreground: p.muted, cut: .Middle })
     if !b.note.is_empty() {
         v.text_untrusted(" ${b.note}", .{ width: .Fill, foreground: p.warning })
         return
@@ -182,10 +188,10 @@ fn draw_footer(b: Browser, p: Ink, mut v: tui.View<Msg>) {
         if !b.visible.is_empty() {
             if width >= 59 { hint(mut v, p, "Space", "details") }
             if width >= 70 { hint(mut v, p, "o", "overlap") }
-            if width >= 85 { hint(mut v, p, "c", "cleanup") }
-            if width >= 95 { hint(mut v, p, "n", "new") }
+            if width >= 90 { hint(mut v, p, "c", "cleanup") }
+            if width >= 98 { hint(mut v, p, "n", "new") }
             if width >= 107 { hint(mut v, p, "b", "branch") }
-            if width >= 117 { hint(mut v, p, "t", "shell") }
+            if width >= 79 { hint(mut v, p, "t", "shell") }
             if width >= 128 { hint(mut v, p, "d", "remove") }
         }
         hint(mut v, p, "?", "actions")
@@ -207,9 +213,9 @@ fn draw(b: Browser, mut v: tui.View<Msg>) {
     let prompt = b.mode is .Confirm || b.mode is .New
     let overhead = if compact { 3u64 } else { 8u64 }
     let room = room_for(height, overhead + if prompt && (compact || !b.review.active) { 1 } else { 0 })
-    let title = if b.review.active { review_title(b, compact) } else if b.query.is_empty() { short_path(b.home, b.root) } else { "/ ${b.query}" }
+    let title = if b.mode is .Search { b.query.clone() } else if b.review.active { review_title(b, compact) } else if b.query.is_empty() { short_path(b.home, b.root) } else { "/ ${b.query}" }
     v.col(page_box(compact)) { mut v =>
-        heading(mut v, p, title, b.visible.len(), b.cursor, b.failures + b.scan_errors)
+        heading(mut v, p, title, b.visible.len(), b.cursor, b.failures + b.scan_errors, b.mode is .Search)
         if !compact && !b.review.active { v.spacer(.Fill, .Fixed(1)) }
         draw_list(b, p, compact, room, mut v)
         if !compact { v.divider(.{ foreground: p.rule }) }
