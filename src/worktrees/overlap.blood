@@ -1,11 +1,12 @@
 namespace vein
 
 // A path can be committed on a branch and then edited again locally.
-@derive(std.Json, Copy)
+@derive(std.Json)
 struct Touch {
     committed: bool = false,
     working: bool = false,
     reserved: bool = false,
+    scope: str = "",
 }
 
 @derive(std.Json)
@@ -15,6 +16,7 @@ struct OverlapHit {
     path: str,
     peer_path: str,
     peer_branch: str,
+    local_owner: str,
     peer_owner: str,
     ours: Touch,
     theirs: Touch,
@@ -154,97 +156,142 @@ fn file_collisions(mut pairs: Map<str, Vec<str>>, children: Map<str, Touch>, par
     .Some(())
 }
 
-fn OverlapReport.record(mut report: OverlapReport, peer: Tree, kind: str,
+// A working read and its claim are independent of the comparison base.
+// Claims remain useful even when the checkout itself is offline.
+struct OverlapRead {
+    tree: Tree,
+    claim: Claim,
+    scope: OverlapScope = OverlapScope {},
+    working: Set<str> = Set.new(),
+    issue: str = "",
+}
+
+fn read_overlap(t: Tree, paths: Vec<str>) -> OverlapRead needs { std.sys.Process, std.sys.Fs } {
+    let read = OverlapRead { tree: t.clone(), claim: t.claim() }
+    if t.missing { read.issue = "missing"; return read }
+    let .Some(scope) = overlap_scope(t.path, paths) else { read.issue = "path_unavailable"; return read }
+    let .Some(work) = working_paths(t, scope.paths) else { read.issue = "status_unavailable"; return read }
+    // A blocking file can widen Git's pathspec. Only the original requests
+    // determine which declared scopes are relevant to this comparison.
+    if !scope.requested.is_empty() {
+        read.claim.reserved.retain { name =>
+            scope.requested.items_view().any({ path => scopes_intersect(name, path) })
+        }
+    }
+    read.scope = move scope
+    read.working = move work
+    read
+}
+
+fn Touch.with_claim(t: Touch, claim: Claim, path: str) -> Touch {
+    let scope = claim.scope_for(path)
+    Touch { committed: t.committed, working: t.working, reserved: !scope.is_empty(), scope: move scope }
+}
+
+fn OverlapReport.record(mut report: OverlapReport, here: OverlapRead, peer: OverlapRead, kind: str,
     local: str, path: str, ours: Touch, theirs: Touch) {
     report.hits.push(OverlapHit {
         kind: kind.clone(), local_path: local.clone(), path: path.clone(),
-        peer_path: peer.path.clone(), peer_branch: peer.branch.clone(), peer_owner: peer.owner(),
-        ours, theirs,
+        peer_path: peer.tree.path.clone(), peer_branch: peer.tree.branch.clone(),
+        local_owner: here.claim.owner.clone(), peer_owner: peer.claim.owner.clone(),
+        ours: ours.with_claim(here.claim, local), theirs: theirs.with_claim(peer.claim, path),
     })
 }
 
-// A query about tomorrow's edits can still see reservations on an unavailable
-// disk. Report the declared scope once even if several requested files match.
-fn planned_paths(mut report: OverlapReport, peer: Tree, paths: Vec<str>) {
-    let claim = peer.claim()
-    for scope in claim.reserved {
+// One fallback per requested reservation, including when the peer is missing.
+// A concrete edit under a directory covers that edit, not every other query.
+fn planned_paths(mut report: OverlapReport, here: OverlapRead, peer: OverlapRead, paths: Vec<str>, first: u64) {
+    for scope in peer.claim.reserved {
         for path in paths {
             let request = std.path.normalize(path)
-            if scopes_intersect(scope, request) {
-                report.record(peer, "reservation", request, scope, Touch {}, Touch { reserved: true })
+            if !scopes_intersect(scope, request) { continue }
+            let covered = for i in first..report.hits.len() {
+                let hit = report.hits[i]
+                if hit.theirs.scope != scope { continue }
+                let edited = if hit.kind == "reservation" { hit.local_path } else { hit.path }
+                if scopes_intersect(edited, request) { break true }
+            } else { false }
+            if !covered {
+                report.record(here, peer, "reservation", request, scope,
+                    Touch { working: here.working.contains(request) }, Touch {})
                 break
             }
         }
     }
 }
 
-// Prefer the observed file when both sides edited it. Otherwise a reserved
-// directory may explain who else is about to touch this particular file.
-fn reserved_edits(mut report: OverlapReport, peer: Tree, claim: Claim, edits: Map<str, Touch>,
-    opposite: Map<str, Touch>, ours: bool) {
+// Keep scopes that intersect an edit but did not already contribute to an
+// observed same-path or file/directory match for that edit.
+fn reserved_edits(mut report: OverlapReport, here: OverlapRead, peer: OverlapRead,
+    edits: Map<str, Touch>, local_claim: bool, first: u64) {
+    let claim = if local_claim { here.claim } else { peer.claim }
     if claim.reserved.is_empty() { return }
+    let seen: Set<(str, str)> = Set.new()
+    for i in first..report.hits.len() {
+        let hit = report.hits[i]
+        let scope = if local_claim { hit.ours.scope } else { hit.theirs.scope }
+        if scope.is_empty() { continue }
+        let path = if local_claim { hit.path } else { hit.local_path }
+        let _ = seen.insert((path.clone(), scope.clone()))
+    }
     let paths = edits.keys()
     paths.sort()
     for path in paths {
-        if opposite.contains(path) { continue }
         let .Some(touch) = edits.lookup(path) else { continue }
         for scope in claim.reserved {
-            if !scopes_intersect(scope, path) { continue }
-            let intent = Touch { reserved: true }
-            if ours { report.record(peer, "reservation", scope, path, intent, touch) }
-            else { report.record(peer, "reservation", path, scope, touch, intent) }
+            if !scopes_intersect(scope, path) || seen.contains((path.clone(), scope.clone())) { continue }
+            if local_claim { report.record(here, peer, "reservation", scope, path, Touch {}, touch) }
+            else { report.record(here, peer, "reservation", path, scope, touch, Touch {}) }
         }
     }
 }
 
-fn compare_peer(mut report: OverlapReport, selected: Tree, working: Set<str>, peer: Tree, paths: Vec<str>,
-    local: OverlapScope) needs { std.sys.Process, std.sys.Fs } {
-    if !paths.is_empty() { planned_paths(mut report, peer, paths) }
-    if peer.missing { report.skip(peer.path, "missing"); return }
-    let .Some(scope) = overlap_scope(peer.path, paths) else { report.skip(peer.path, "path_unavailable"); return }
-    let .Some(other_work) = working_paths(peer, scope.paths) else { report.skip(peer.path, "status_unavailable"); return }
-    let .Some(other_commits) = committed_paths(peer, selected, scope.paths) else { report.skip(peer.path, "history_unavailable"); return }
-    let theirs = touches(scope, other_work, other_commits)
-    let remote = peer.claim()
-    if theirs.is_empty() && (!paths.is_empty() || remote.reserved.is_empty()) { report.checked += 1; return }
+fn compare_peer(mut report: OverlapReport, here: OverlapRead, peer: OverlapRead) needs { std.sys.Process, std.sys.Fs } {
+    if !peer.issue.is_empty() { report.skip(peer.tree.path, peer.issue); return }
+    let .Some(other_commits) = committed_paths(peer.tree, here.tree, peer.scope.paths) else {
+        report.skip(peer.tree.path, "history_unavailable")
+        return
+    }
+    let theirs = touches(peer.scope, peer.working, other_commits)
+    if theirs.is_empty() && peer.claim.reserved.is_empty() { report.checked += 1; return }
     let touched = theirs.keys()
     touched.sort()
+    let filtered = !here.scope.paths.is_empty()
     // Limit our diff to the peer's paths for small sets, including ancestors
     // which may be files on this side of the comparison.
-    let focused = paths.is_empty() && selected.head != peer.head && touched.len() <= 64 && remote.reserved.is_empty()
-    let .Some(focus) = overlap_scope(selected.path, if focused { touched } else { [] }) else {
-        report.skip(peer.path, "path_unavailable")
+    let focused = !filtered && here.tree.head != peer.tree.head && touched.len() <= 64 && peer.claim.reserved.is_empty()
+    let .Some(focus) = overlap_scope(here.tree.path, if focused { touched } else { [] }) else {
+        report.skip(peer.tree.path, "path_unavailable")
         return
     }
-    let .Some(commits) = committed_paths(selected, peer, if focused { focus.paths } else { local.paths }) else {
-        report.skip(peer.path, "history_unavailable")
+    let .Some(commits) = committed_paths(here.tree, peer.tree, if focused { focus.paths } else { here.scope.paths }) else {
+        report.skip(peer.tree.path, "history_unavailable")
         return
     }
-    let ours = touches(local, working, commits)
+    let ours = touches(here.scope, here.working, commits)
     let pairs: Map<str, Vec<str>> = Map.new()
-    if file_collisions(mut pairs, ours, theirs, selected.path, peer.path, false).is_none() ||
-       file_collisions(mut pairs, theirs, ours, peer.path, selected.path, true).is_none() {
-        report.skip(peer.path, "path_unavailable")
+    if file_collisions(mut pairs, ours, theirs, here.tree.path, peer.tree.path, false).is_none() ||
+       file_collisions(mut pairs, theirs, ours, peer.tree.path, here.tree.path, true).is_none() {
+        report.skip(peer.tree.path, "path_unavailable")
         return
     }
     report.checked += 1
-    if paths.is_empty() {
-        reserved_edits(mut report, peer, selected.claim(), theirs, ours, true)
-        reserved_edits(mut report, peer, remote, ours, theirs, false)
-    }
+    let first = report.hits.len()
     for path in touched {
         let .Some(their_touch) = theirs.lookup(path) else { continue }
         let matches = pairs.take_or_default(path)
         if matches.is_empty() {
-            if paths.is_empty() && !ours.contains(path) { continue }
-            matches.push(scope.blocked.lookup(path) ?? path.clone())
+            if !filtered && !ours.contains(path) { continue }
+            matches.push(peer.scope.blocked.lookup(path) ?? path.clone())
         }
         matches.sort()
         for name in matches {
             let kind = if name == path { "same_path" } else { "file_directory" }
-            report.record(peer, kind, name, path, ours.lookup(name) ?? Touch {}, their_touch)
+            report.record(here, peer, kind, name, path, ours.lookup(name) ?? Touch {}, their_touch)
         }
     }
+    reserved_edits(mut report, here, peer, theirs, true, first)
+    reserved_edits(mut report, here, peer, ours, false, first)
 }
 
 fn same_checkouts(before: Vec<Tree>, after: Vec<Tree>) -> bool {
@@ -274,10 +321,14 @@ fn overlap(selected: Tree, paths: Vec<str>) -> OverlapReport needs { std.sys.Pro
     }
     if !found { report.skip(selected.path, "checkout_changed"); return report }
     if trees.len() == 1 { return report }
-    let .Some(local) = overlap_scope(selected.path, paths) else { report.skip(selected.path, "path_unavailable"); return report }
-    let .Some(working) = working_paths(selected, local.paths) else { report.skip(selected.path, "status_unavailable"); return report }
-    for peer in trees {
-        if peer.path != selected.path { compare_peer(mut report, selected, working, peer, paths, local) }
+    let here = read_overlap(selected, paths)
+    if !here.issue.is_empty() { report.skip(selected.path, here.issue); return report }
+    for row in trees {
+        if row.path == selected.path { continue }
+        let peer = read_overlap(row, paths)
+        let first = report.hits.len()
+        compare_peer(mut report, here, peer)
+        if !paths.is_empty() { planned_paths(mut report, here, peer, paths, first) }
     }
     if !same_checkouts(trees, read_trees(selected.repo)) {
         report = OverlapReport {}
@@ -294,14 +345,14 @@ fn OverlapHit.label(hit: OverlapHit) -> str {
 
 fn OverlapHit.context(hit: OverlapHit) -> str {
     if hit.kind == "file_directory" { return "File/directory · ${hit.label()}" }
-    if hit.ours.reserved { return "Reserved here · ${hit.local_path}" }
-    if hit.theirs.reserved { return "@${hit.peer_owner} reserved ${hit.path}" }
+    if hit.ours.reserved { return "@${hit.local_owner} reserved ${hit.ours.scope} here" }
+    if hit.theirs.reserved { return "@${hit.peer_owner} reserved ${hit.theirs.scope}" }
     ""
 }
 
 fn touch_label(t: Touch) -> str {
-    if t.reserved { return "reserved" }
-    if !t.committed && !t.working { return "planned" }
     if t.working && t.committed { return "both" }
-    if t.working { "local" } else { "committed" }
+    if t.working { return "local" }
+    if t.committed { return "committed" }
+    if t.reserved { "reserved" } else { "planned" }
 }

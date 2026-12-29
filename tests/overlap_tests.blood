@@ -106,6 +106,7 @@ test "overlap catches file and directory collisions in either direction" {
         let topic = temp.join("topic")?
         init_repo(repo)?
         assert ok(git(repo, ["worktree", "add", "-b", "topic", topic.clone()])?)
+        assert set_claim(checkout(topic)?, "agent", .Claim, ["fixture"])?.changed
         std.sys.write_text(std.path.join(topic, "fixture"), "blocked")?
         let planned = overlap(checkout(repo)?, ["./fixture/vendor", "fixture/"])
         assert planned.checked == 1 && planned.hits.len() == 1
@@ -128,6 +129,7 @@ test "overlap catches file and directory collisions in either direction" {
         assert blocked.hits.len() == 1 && blocked.hits[0].path == "fixture"
         assert blocked.hits[0].kind == "file_directory" && blocked.hits[0].local_path == "fixture/vendor"
         assert blocked.hits[0].ours.committed && blocked.hits[0].theirs.committed
+        assert blocked.hits[0].theirs.reserved && blocked.hits[0].theirs.scope == "fixture"
         let reverse = overlap(theirs, [])
         assert reverse.hits.len() == 1 && reverse.hits[0].path == "fixture/vendor"
         assert reverse.hits[0].kind == "file_directory" && reverse.hits[0].local_path == "fixture"
@@ -137,6 +139,8 @@ test "overlap catches file and directory collisions in either direction" {
         assert overlap(theirs, ["fixture/"]).hits.len() == 1
         assert overlap(ours, ["."]).hits.len() == 1
         assert overlap(ours, ["./"]).hits.len() == 1
+        assert reverse.hits[0].ours.reserved && reverse.hits[0].ours.scope == "fixture"
+        assert set_claim(theirs, "agent", .Release)?.changed
         std.sys.Fs.remove(std.path.join(topic, "fixture"))?
         assert overlap(ours, []).hits.is_empty()
     }

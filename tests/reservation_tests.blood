@@ -95,5 +95,69 @@ test "overlap pairs intentions with another agent's query, edits and commit" {
         let both = overlap(b, [])
         assert both.hits.len() == 1 && both.hits[0].kind == "same_path"
         assert both.hits[0].ours.working && both.hits[0].theirs.committed
+        assert both.hits[0].ours.reserved && both.hits[0].ours.scope == "src"
+        let targeted = overlap(checkout(repo)?, ["src/card", "src/another"])
+        assert targeted.hits.len() == 2 && targeted.hits[0].kind == "same_path"
+        assert targeted.hits[0].theirs.reserved && targeted.hits[0].theirs.scope == "src"
+        assert targeted.hits[0].path == "src/card" && targeted.hits[0].local_path == "src/card"
+        assert targeted.hits[1].kind == "reservation" && targeted.hits[1].local_path == "src/another"
+        assert targeted.hits[1].theirs.scope == "src" && !targeted.hits[1].theirs.working
+    }
+}
+
+test "overlap JSON keeps committed, working and reserved facts together in both directions" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-overlap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("main")?
+        let peer = temp.join("peer")?
+        init_repo(repo)?
+        let _ = provision(checkout(repo)?, Request { branch: "topic", path: peer.clone(), owner: "agent", reserve: ["f"] })?
+        std.sys.write_text(temp.join("main/f")?, "committed")?
+        assert ok(git(repo, ["add", "f"])?)
+        advance(repo)?
+        let plan = overlap(checkout(peer)?, ["f"])
+        assert plan.hits.len() == 1 && plan.hits[0].theirs.committed
+        assert plan.hits[0].ours.reserved && !plan.hits[0].ours.working
+        assert plan.hits[0].local_owner == "agent" && plan.hits[0].ours.scope == "f"
+        std.sys.write_text(temp.join("peer/f")?, "other")?
+        assert ok(git(peer, ["add", "f"])?)
+        advance(peer)?
+        std.sys.write_text(temp.join("peer/f")?, "pending")?
+        let args = cli.parse<Options>(["overlap", "f", "--json", "-C", repo.clone()])?
+        let answer = std.json.decode<Envelope<OverlapReport>>(overlap_command(args, ["f"])?.out)?
+        assert answer.ok && answer.data.hits.len() == 1
+        let hit = answer.data.hits[0]
+        assert hit.kind == "same_path" && hit.ours.committed && !hit.ours.reserved && hit.ours.scope.is_empty()
+        assert hit.theirs.working && hit.theirs.committed && hit.theirs.reserved
+        assert hit.theirs.scope == "f" && hit.peer_owner == "agent"
+        let all = overlap(checkout(repo)?, [])
+        assert all.hits.len() == 1 && std.json.encode(all) == std.json.encode(answer.data)
+    }
+}
+
+test "a blocking file cannot broaden the set of reservations in a filtered overlap" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-overlap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("main")?
+        let peer = temp.join("peer")?
+        init_repo(repo)?
+        let here = checkout(repo)?
+        let _ = provision(here, Request { branch: "topic", path: peer.clone(), owner: "agent",
+            reserve: ["src/needed", "src/unrelated"] })?
+        std.sys.write_text(temp.join("main/src")?, "a file blocks both scopes")?
+        let narrow = overlap(here, ["src/needed"])
+        assert narrow.hits.len() == 1
+        assert narrow.hits[0].theirs.scope == "src/needed" && narrow.hits[0].ours.working
+        let broad = overlap(here, ["src/"])
+        assert broad.hits.len() == 2 && broad.hits[0].theirs.scope == "src/needed"
+        assert broad.hits[1].theirs.scope == "src/unrelated"
+        std.sys.Fs.remove_tree(peer)?
+        let offline = overlap(here, ["src/needed", "src/unrelated"])
+        assert offline.hits.len() == 2 && offline.skipped.len() == 1 && offline.checked == 0
+        assert offline.skipped[0].reason == "missing"
     }
 }

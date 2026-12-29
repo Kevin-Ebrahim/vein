@@ -16,6 +16,15 @@ fn covers_path(root: str, path: str) -> bool {
     root == "." || root == path || path.starts_with("$root/")
 }
 
+// Claims are normalized, so at most one declared scope covers a given path.
+// A claim for src/card does not make unrelated edits under src reserved.
+fn Claim.scope_for(c: Claim, path: str) -> str {
+    for scope in c.reserved {
+        if covers_path(scope, path) { return scope.clone() }
+    }
+    ""
+}
+
 fn scopes_intersect(first: str, second: str) -> bool {
     covers_path(first, second) || covers_path(second, first)
 }
