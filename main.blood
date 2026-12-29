@@ -1,0 +1,22 @@
+namespace vein
+
+fn display(value: str) -> str {
+    let result = ""
+    for c in value.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { result.push("?") }
+        else { result.push_scalar(c) }
+    }
+    result
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let home = std.sys.Env.var("HOME") ?? "."
+    let root = args.get_cloned(0) ?? std.path.join(home, "Dev")
+    let trees = scan(root)
+    for t in trees {
+        std.sys.Stdio.write_out(display("${t.name()}  ${t.label()}  ${t.summary()}  ${t.path}"))?
+        std.sys.Stdio.write_out("\n")?
+    }
+    0
+}
