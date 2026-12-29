@@ -1,55 +1,75 @@
 # Vein
 
-A keyboard-driven Git worktree manager written in Blood. Vein reads Git's worktree registry on each scan and keeps no separate database.
+A keyboard-driven Git worktree manager for Linux, written in Blood. Browse projects, resume an agent’s checkout, and see which branches are touching the same files. Vein reads Git’s worktree registry and needs no daemon.
 
-## Run
+## Start
 
-Build with Blood 0.0.26 and Git on Linux. The package pins the compiler and its dependencies.
+Build with Blood 0.0.26 and Git on Linux. The package pins the compiler and its dependencies. Vein uses util-linux `flock` during creation and local setup, and GNU `du` for disk usage.
 
 ```sh
-blood build --dev
+blood build
 ./vein                    # Browse ~/Dev
-./vein ~/Dev/pleat        # Focus on a single checkout and its worktrees
-./vein list ~/Dev         # Print a plain-text inventory
+./vein .                  # Focus on this repository
+./vein list . --fast --json
+./vein help ensure
 ```
 
-Pass a repository or a directory containing repositories up to two levels deep. Discovery skips hidden directories, node_modules and worktrees folders. Git supplies the linked checkouts, including those outside the search root. Only open trusted repositories. Git can run local hooks and filters.
+Run `vein` once it is on your PATH. You can also pass a directory containing repositories up to two levels deep. Discovery skips hidden folders, `node_modules` and `worktrees` directories. Git supplies linked checkouts even outside the scan root. Only open trusted projects. Git can run local hooks and filters.
 
-## Keys
+## Get around
 
-| Key | Action |
+| Keys | Action |
 | --- | --- |
-| ↑ ↓ or j k | Move the selection |
-| g / G | Jump to the first or last result |
-| / | Filter by repository, branch or path. Enter accepts and Esc clears |
-| Space | Inspect the selected worktree. Space or Esc returns to the filtered list |
-| Enter | Open the checkout in Neovim |
-| t | Start a shell in the checkout. Use exit to return to the original shell |
-| n | Create a branch and worktree from the selected commit |
-| b | Choose an existing local branch. Type to filter, use ↑ ↓ to select and Enter to add its worktree |
-| d | Request removal. Only y confirms |
-| s | Measure disk usage with du |
-| r | Rescan and keep the selection if possible |
-| ? / q | Show help or quit |
+| ↑ ↓ or j k · g G | Move through rows · first or last |
+| ← → | Jump between projects |
+| / · Ctrl-U | Search by project, branch, path or @owner · clear input |
+| Enter · t | Open Neovim · start a subshell in the checkout |
+| Space · s | Inspect history, changes and removal blockers · measure disk usage |
+| o · O | Compare this checkout with its peers · compare all pairs in its repository |
+| c | Review linked checkouts in the current filter for cleanup |
+| n · b | Create from the selected commit · reopen an unused local branch |
+| d | Preview one removal. Only a fresh y press confirms |
+| r · ? · Esc · q | Refresh · search actions · go back · quit |
 
-## Worktree details
+In the all-pairs view, press ← or → to jump to either side. In cleanup, use Space to inspect a candidate before pressing d. A clean Git status can still hide protected files.
 
-Press Space to see the latest commit, ahead and behind counts relative to the primary checkout, upstream tracking, disk usage, removal blockers and file paths. Use ↑ ↓ or j k to scroll, g / G for the first or last line and r to refresh the selected checkout. Disk usage and ignored paths are loaded on demand. Upstream status uses local Git refs and reflects the last fetch for remote branches.
+To change directories **in the current Bash shell**, source the optional helper from this checkout. It leaves your shell configuration alone.
 
-Changed paths use Git’s two status columns for the index and working tree. `??` marks untracked files. Ignored paths appear separately. The change count is the number of Git status entries with rename detection off. An untracked directory can count as one entry. A `behind` label means the linked commit is a strict ancestor of the primary checkout's current commit. Vein does not contact a remote or check PR status.
+```bash
+source shell/vein.bash
+vein_cd                    # Type to search. Enter selects. Esc cancels.
+vein_cd @job-7
+```
 
-## Creating and removing worktrees
+## Coordinate work
 
-New branches such as `feat/search` go under `~/Dev/worktrees/<repo>/feat-search`. The new checkout starts at the selected commit and excludes uncommitted changes. Use `b` to reopen a branch after removal. The picker excludes branches already checked out and starts the worktree at the chosen branch’s own tip. Neither action overwrites an existing destination. If the primary checkout has a `.worktreeinclude`, Vein calls the optional `t3-worktree-include` helper. A helper failure leaves the new checkout in place.
+```sh
+vein -C . list --fast --json
+vein overlap src/search --json
+vein ensure feat/search --from main --owner job-7 --reserve src/search --json
+vein -C . pick @job-7 --json
+vein overlap --all --json
+```
 
-Removal keeps the branch. Vein refuses primary, locked, detached, missing and dirty checkouts. After confirmation it checks the registration, branch and commit again, checks for ignored and untracked files, then asks Git to remove the checkout without force. A checkout marked clean can still contain ignored files and be protected.
+Use the returned `data.path` for subsequent work. A claim is a cooperative Git worktree lock. It survives a crashed agent. A reservation records intent before edits appear in Git. Other Vein reservations cannot claim overlapping paths. Plain Git and editors can still write them. [Agent guide and recovery](docs/agents.md).
 
-## Code guide
+## Lifecycle and safety
 
-Vein is one Blood package. Start at [src/main.blood](src/main.blood) to see how it selects a terminal or plain output.
+- `feat/search` goes under `~/Dev/worktrees/<repo>/feat-search`. New worktrees start at a commit and exclude uncommitted changes. Existing branches retain their own tips.
+- When the primary checkout opts in with `.worktreeinclude`, Vein invokes `t3-worktree-include`. Use root-anchored patterns and verify the file is ignored in both checkouts. Existing local values are preserved.
+- Removal keeps the branch. Vein refuses primary, detached, unborn, missing, unverified, locked or changed checkouts. It checks ignored and unindexed files, hidden index flags, submodules, nested repositories, active Git operations, mounts, private history and visible Linux working directories. It repeats these checks before calling Git without force.
+- Review open editors and external workspaces yourself. Unsaved buffers and some processes are invisible. Checks cannot prevent unrelated writers racing the final Git command. Stop other writers before confirming.
+- Upstream distance is local and reflects the last fetch. A behind label means the linked commit is a strict ancestor of the primary commit. Overlap identifies shared paths. It cannot predict every merge conflict.
 
-- [src/worktrees](src/worktrees) reads Git state and owns checkout operations. Follow `parse_trees` in [inventory.blood](src/worktrees/inventory.blood) from NUL-delimited records to rows. Compare it with `inventory`, which declares filesystem and process effects.
-- [src/tui](src/tui) handles keyboard input and renders the browser, branch picker and details.
-- [tests](tests) exercises the workflows using disposable repositories and Blood’s terminal test harness.
+## Repository guide
 
-Run `blood check`, `blood test` and `blood lint` from the repository root.
+| Directory | Responsibility |
+| --- | --- |
+| [src/main.blood](src/main.blood) | Routing, terminal startup and launching a selection |
+| [src/worktrees](src/worktrees) | Git state, location verification, claims, setup, comparison and removal |
+| [src/cli](src/cli) | Arguments, help and versioned responses |
+| [src/tui](src/tui) | Browser, keyboard handling, asynchronous reads and rendering |
+| [tests](tests) | Blood regression tests and executable tests in disposable Git repositories |
+| [shell](shell) | Optional Bash integration |
+
+Run `blood check`, `blood test`, `blood lint`, `blood build`, then `python3 tests/integration.py ./vein`. The executable tests use Python 3.11+ and an isolated home directory.
