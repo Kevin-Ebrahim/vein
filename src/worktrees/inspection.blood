@@ -1,39 +1,128 @@
 namespace vein
 
-fn disk_usage(path: str) -> str needs { std.sys.Process } {
+@derive(std.Json)
+struct Commit {
+    date: str,
+    subject: str,
+}
+
+@derive(std.Json, Copy)
+struct Distance {
+    ahead: u64,
+    behind: u64,
+}
+
+@derive(std.Json)
+struct Comparison {
+    name: str,
+    distance: Option<Distance>,
+    gone: bool = false,
+}
+
+@derive(std.Json)
+struct Inspection {
+    checkout: CheckoutInfo,
+    commit: Option<Commit> = .None,
+    primary: Option<Comparison> = .None,
+    upstream: Option<Comparison> = .None,
+    disk_bytes: Option<u64> = .None,
+    files: Option<LocalFiles> = .None,
+    removal_blocker: Option<Problem> = .None,
+    unavailable: Vec<str> = [],
+}
+
+fn disk_bytes(path: str) -> Option<u64> needs { std.sys.Process } {
     let cmd = std.sys.command("du")
-    std.sys.arg(mut cmd, "-sh")
+    std.sys.arg(mut cmd, "-sB1")
     std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, path)
-    if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
-        if ok(out) && !out.stdout.is_empty() { return out.stdout.split("\t")[0].clone() }
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return .None }
+    if !ok(out) || out.stdout.is_empty() { return .None }
+    let size: Option<u64> = try std.num.parse_u64(out.stdout.split("\t")[0])
+    size
+}
+
+priv fn latest(t: Tree) -> Option<Commit> needs { std.sys.Process } {
+    let out = probe_text(t.repo, ["log", "-1", "--no-notes", "--no-show-signature",
+        "--format=%cs%x00%s", t.head.clone(), "--"])?
+    let fields = out.split("\0")
+    if fields.len() != 2 { return .None }
+    .Some(Commit { date: fields[0].clone(), subject: fields[1].trim() })
+}
+
+priv fn distance(t: Tree, base: str) -> Option<Distance> needs { std.sys.Process } {
+    let out = probe_text(t.repo, ["rev-list", "--left-right", "--count", "${t.head}...$base", "--"])?
+    let counts = out.trim().split("\t")
+    if counts.len() != 2 { return .None }
+    let ahead: Option<u64> = try std.num.parse_u64(counts[0])
+    let behind: Option<u64> = try std.num.parse_u64(counts[1])
+    .Some(Distance { ahead: ahead?, behind: behind? })
+}
+
+priv fn compare_refs(t: Tree, primary: Tree, mut data: Inspection) needs { std.sys.Process } {
+    if !t.primary() && primary.primary() {
+        let delta = distance(t, primary.head)
+        if delta.is_none() { data.unavailable.push("primary") }
+        data.primary = .Some(Comparison { name: primary.label(), distance: move delta })
     }
-    "unavailable"
+    if t.branch.is_empty() { return }
+    let .Some(out) = probe_text(t.repo, ["for-each-ref", "--format=%(upstream)%00%(upstream:short)",
+        "refs/heads/${t.branch}"]) else { data.unavailable.push("upstream"); return }
+    let fields = out.trim().split("\0")
+    if fields.len() != 2 || fields[0].is_empty() { return }
+    let delta = distance(t, fields[0])
+    let gone = false
+    if delta.is_none() {
+        if (try git(t.repo, ["show-ref", "--verify", "--quiet", fields[0].clone()])) is .Ok(check) {
+            gone = check.status == .Code(1)
+        }
+        if !gone { data.unavailable.push("upstream") }
+    }
+    data.upstream = .Some(Comparison { name: fields[1].clone(), distance: move delta, gone })
 }
 
-fn latest_commit(t: Tree) -> str needs { std.sys.Process } {
-    if t.unborn() { return "No commits yet" }
-    let .Ok(out) = try git(t.repo, ["log", "-1", "--no-show-signature", "--format=%h · %cs · %s", t.head.clone(), "--"]) else { return "unavailable" }
-    if !ok(out) { return "unavailable" }
-    out.stdout.trim()
-}
-
-fn comparison(t: Tree, primary: Tree) -> str needs { std.sys.Process } {
-    if t.path == t.repo { return "This checkout" }
-    if primary.path != t.repo || primary.head.is_empty() || t.head.is_empty() { return "unavailable" }
-    let .Ok(out) = try git(t.repo, ["rev-list", "--left-right", "--count", "${t.head}...${primary.head}", "--"]) else { return "unavailable" }
-    let counts = out.stdout.trim().split("\t")
-    if !ok(out) || counts.len() != 2 { return "unavailable" }
-    "${primary.label()} · ${counts[0]} ahead · ${counts[1]} behind"
-}
-
-fn tracking(t: Tree) -> str needs { std.sys.Process } {
-    if t.branch.is_empty() { return "Detached HEAD" }
-    let .Ok(out) = try git(t.repo, ["for-each-ref", "--format=%(upstream:short)%00%(upstream:track,nobracket)",
-        "refs/heads/${t.branch}"]) else { return "unavailable" }
-    if !ok(out) { return "unavailable" }
-    let fields = out.stdout.trim().split("\0")
-    if fields.is_empty() || fields[0].is_empty() { return "Not configured" }
-    let state = if fields.len() < 2 || fields[1].is_empty() { "up to date" } else { fields[1].clone() }
-    "${fields[0]} · $state"
+// Only the selected row is refreshed. Use the same facts for scripts and the
+// terminal, including unknown values and the exact reason removal is blocked.
+fn inspect_checkout(mut selected: Tree, measure: bool = true) -> Inspection needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let trees = read_trees(selected.repo)
+    for row in trees {
+        if row.path != selected.path || row.branch != selected.branch { continue }
+        selected = row.clone()
+        let data = Inspection { checkout: info(row) }
+        if row.missing {
+            data.removal_blocker = .Some(Problem { code: "missing", message: "Worktree is missing" })
+            return data
+        }
+        if !row.primary() { let _ = linked_metadata(row)? }
+        if !row.unborn() {
+            data.commit = latest(row)
+            if data.commit.is_none() { data.unavailable.push("commit") }
+            compare_refs(row, trees[0], mut data)
+        }
+        if measure {
+            data.disk_bytes = disk_bytes(row.path)
+            if data.disk_bytes.is_none() { data.unavailable.push("disk_bytes") }
+        }
+        let compared = false
+        if data.primary is .Some(p) && p.distance is .Some(delta) {
+            compared = true
+            selected.behind = !row.branch.is_empty() && delta.ahead == 0 && delta.behind > 0
+        }
+        data.files = local_files(row.path)
+        if data.files is .Some(files) {
+            selected.changes = .Some(files.changed.len())
+            if (try removal_receipt(selected, !files.ignored.is_empty())) is .Err(err) {
+                data.removal_blocker = .Some(move err)
+            }
+        } else {
+            data.unavailable.push("files")
+            data.removal_blocker = .Some(Problem { code: "unknown", message: "Cannot read Git status" })
+        }
+        data.checkout = info(selected, compared)
+        return data
+    }
+    selected.changes = .None
+    selected.behind = false
+    fail checkout_changed(selected.path)
 }

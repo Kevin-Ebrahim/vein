@@ -156,7 +156,7 @@ fn browse_key(mut b: Browser, code: u32) -> tui.Action needs { std.sys.Process, 
     } else if code == 'o' {
         b.shared = OverlapView { report: overlap(b.trees[b.visible[b.cursor]], []) }
         b.mode = .Overlap
-    } else if code == 's' { b.note = "Disk usage  ${disk_usage(b.trees[b.visible[b.cursor]].path)}" }
+    } else if code == 's' { b.note = "Disk usage  ${format_size(disk_bytes(b.trees[b.visible[b.cursor]].path))}" }
     else if code == 'd' {
         let t = b.trees[b.visible[b.cursor]]
         if !b.pending.contains(b.visible[b.cursor]) { b.note = removal_block(t) }

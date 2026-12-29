@@ -100,6 +100,7 @@ fn command(o: Options, op: str, operands: Vec<str>, home: str) -> Reply needs { 
     validate_args(o, op, operands)?
     match op {
         "list" => list_command(o, o.root(home, operands))?,
+        "inspect" => inspect_command(o, o.target(operands.get_cloned(0) ?? "."))?,
         "ensure" => ensure_command(o, operands[0], home)?,
         "setup" => setup_command(o, o.target(operands[0]))?,
         "path" => path_command(o, operands[0])?,
@@ -107,4 +108,24 @@ fn command(o: Options, op: str, operands: Vec<str>, home: str) -> Reply needs { 
         "overlap" => overlap_command(o, operands)?,
         _ => fail usage("Unknown command"),
     }
+}
+
+fn inspect_command(o: Options, path: str) -> Reply needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let t = checkout(path)?
+    let data = inspect_checkout(mut t)?
+    let text = ""
+    if !o.json {
+        text.push("${display(t.label())}  ${display(t.path)}\n")
+        for line in detail_lines(t, data).lines {
+            let label = line.label.clone()
+            while label.len() < 11 { label.push(" ") }
+            text.push("  $label${display(line.value)}\n")
+        }
+    }
+    let error: Option<Problem> = .None
+    if !data.unavailable.is_empty() {
+        error = .Some(Problem { code: "partial", message: "Some worktree details are unavailable",
+            hint: "Check Git state and directory access.", path: t.path.clone() })
+    }
+    response("inspect", o.json, move data, text, error)
 }

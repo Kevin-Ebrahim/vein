@@ -48,3 +48,27 @@ test "machine output distinguishes unchecked state from clean and reports failed
         assert partial.data.failures.contains(bad) && partial.data.worktrees[0].changes == .Some(0)
     }
 }
+
+test "inspect returns typed worktree facts and ignored paths without file contents" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-inspect")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        let path = temp.join("linked")?
+        init_repo(repo)?
+        assert create_tree(checkout(repo)?, "feat/nav", path).is_empty()
+        assert ok(git(path, ["branch", "--set-upstream-to=main"])?)
+        advance(repo)?
+        std.sys.write_text(std.path.join(path, ".env"), "local-only content")?
+        let o = cli.parse<Options>(["inspect", path.clone(), "--json"])?
+        let reply = inspect_command(o, path)?
+        assert reply.code == 0 && !reply.out.contains("local-only content")
+        let r = std.json.decode<Envelope<Inspection>>(reply.out)?
+        assert r.ok && r.data.checkout.changes == .Some(0)
+        assert r.data.files is .Some(f) && f.ignored.contains(".env")
+        assert r.data.primary is .Some(p) && p.distance is .Some(delta) && delta.behind == 1
+        assert r.data.upstream is .Some(u) && u.name == "main" && !u.gone
+        assert r.data.removal_blocker is .Some(b) && b.code == "ignored"
+    }
+}

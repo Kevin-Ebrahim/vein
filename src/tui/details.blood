@@ -1,61 +1,14 @@
 namespace vein
 
-struct DetailLine {
-    label: str,
-    value: str,
-}
-
-struct Details {
-    lines: Vec<DetailLine> = [],
-    cursor: u64 = 0,
-}
-
-fn Details.add(mut d: Details, label: str, value: str) {
-    d.lines.push(DetailLine { label: label.clone(), value: value.clone() })
-}
-
-fn inspect_files(mut d: Details, mut t: Tree) needs { std.sys.Process, std.sys.Fs } {
-    let .Some(files) = local_files(t.path) else {
-        d.add("Removal", removal_block(t))
-        d.add("Changes", "Cannot read Git status")
-        return
-    }
-    t.changes = .Some(files.changed.len())
-    let removal = match try removal_receipt(t, !files.ignored.is_empty()) {
-        .Ok(_) => "No blockers found",
-        .Err(err) => err.message.clone(),
-    }
-    d.add("Removal", removal)
-    d.add("Changes", t.status())
-    for entry in files.changed { d.add("", "${entry.xy} ${entry.path}") }
-    if !files.ignored.is_empty() {
-        d.add("Ignored", "${files.ignored.len()} protected")
-        for path in files.ignored { d.add("", path) }
-    }
-}
-
 fn inspect(mut selected: Tree) -> Details needs { std.sys.Process, std.sys.Fs } {
-    let d = Details {}
-    let trees = read_trees(selected.repo)
-    for row in trees {
-        if row.path != selected.path || row.branch != selected.branch { continue }
-        selected = row.clone()
-        if row.missing {
-            d.add("Removal", removal_block(row))
+    let data = inspect_checkout(mut selected) catch {
+        issue => {
+            let d = Details {}
+            d.add("Checkout", issue.message, true)
             return d
-        }
-        d.add("Commit", latest_commit(row))
-        d.add("Primary", comparison(row, trees[0]))
-        d.add("Upstream", tracking(row))
-        d.add("Disk", disk_usage(row.path))
-        selected.behind = behind_primary(row, trees[0])
-        inspect_files(mut d, mut selected)
-        return d
+        },
     }
-    selected.changes = .None
-    selected.behind = false
-    d.add("Checkout", "Unavailable or changed. Refresh the list.")
-    d
+    detail_lines(selected, data)
 }
 
 fn draw_details(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
@@ -78,10 +31,9 @@ fn draw_details(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
                 let line = d.lines[i]
                 let selected = scroll && d.cursor == i
                 let bg = if selected { p.focus } else { ui.tokens.PackedColor.default() }
-                let warn = line.label == "Skipped" || line.label == "Ignored" || (line.label == "Removal" && line.value != "No blockers found")
                 v.row(.{ width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
                     if !line.label.is_empty() {
-                        v.text(if selected { "›${line.label}" } else { " ${line.label}" }, .{ width: .Fixed(11), foreground: if warn { p.warning } else { p.muted }, bold: true })
+                        v.text(if selected { "›${line.label}" } else { " ${line.label}" }, .{ width: .Fixed(11), foreground: if line.warning { p.warning } else { p.muted }, bold: true })
                     } else {
                         cursor_mark(mut v, p, selected)
                     }

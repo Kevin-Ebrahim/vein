@@ -137,12 +137,6 @@ fn ancestry(t: Tree, primary: Tree) -> Option<std.sys.Command> {
     .Some(probe(t.repo, ["merge-base", "--is-ancestor", t.head.clone(), primary.head.clone()]))
 }
 
-fn behind_primary(t: Tree, primary: Tree) -> bool needs { std.sys.Process } {
-    let .Some(cmd) = ancestry(t, primary) else { return false }
-    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return false }
-    ok(out)
-}
-
 // Input order is stable even when Git finishes out of order. A failed slot
 // cannot discard another repo's results. A failed window leaves all slots unknown.
 fn run_queries(queries: Vec<std.sys.Command>) -> Vec<std.sys.BytesOutput> needs { std.sys.Process } {
@@ -234,4 +228,28 @@ fn redirected_git() -> bool needs { std.sys.Env } {
         if std.sys.Env.var(key).is_some() { return true }
     }
     false
+}
+
+@derive(std.Json)
+struct CheckoutInfo {
+    repo: str,
+    path: str,
+    branch: str,
+    head: str,
+    primary: bool,
+    detached: bool,
+    locked: bool,
+    owner: str,
+    missing: bool,
+    changes: Option<u64>,
+    behind: Option<bool>,
+}
+
+fn info(t: Tree, compared: bool = false) -> CheckoutInfo {
+    CheckoutInfo {
+        repo: t.repo.clone(), path: t.path.clone(), branch: t.branch.clone(), head: t.head.clone(),
+        primary: t.primary(), detached: t.branch.is_empty(), locked: t.locked(), owner: t.owner(),
+        missing: t.missing, changes: t.changes,
+        behind: if compared && !t.primary() && !t.branch.is_empty() && !t.missing { .Some(t.behind) } else { .None },
+    }
 }

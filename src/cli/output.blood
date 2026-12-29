@@ -39,27 +39,3 @@ fn rejected(op: str, json: bool, err: Problem) -> Reply {
     let empty: Option<str> = .None
     response(op, json, move empty, "", .Some(err.clone()))
 }
-
-@derive(std.Json)
-struct CheckoutInfo {
-    repo: str,
-    path: str,
-    branch: str,
-    head: str,
-    primary: bool,
-    detached: bool,
-    locked: bool,
-    owner: str,
-    missing: bool,
-    changes: Option<u64>,
-    behind: Option<bool>,
-}
-
-fn info(t: Tree, compared: bool = false) -> CheckoutInfo {
-    CheckoutInfo {
-        repo: t.repo.clone(), path: t.path.clone(), branch: t.branch.clone(), head: t.head.clone(),
-        primary: t.primary(), detached: t.branch.is_empty(), locked: t.locked(), owner: t.owner(),
-        missing: t.missing, changes: t.changes,
-        behind: if compared && !t.primary() && !t.branch.is_empty() && !t.missing { .Some(t.behind) } else { .None },
-    }
-}
