@@ -23,6 +23,7 @@ enum Strategy { Create, Attach, Reuse }
 struct Provision {
     strategy: Strategy,
     path: str,
+    branch: str,
     head: str,
     setup: Setup = .NotRun,
     claim: Claim = Claim {},
@@ -118,7 +119,8 @@ fn plan_add(t: Tree, req: Request) -> Provision needs { std.sys.Fs, std.sys.Proc
         check_reuse(row, req.owner)?
         if row.unborn() { fail Problem { code: "unborn", message: "Existing checkout has no commit yet", path: row.path.clone() } }
         if row.head != head { fail checkout_changed(row.path) }
-        return Provision { strategy: .Reuse, path: row.path.clone(), head: move head, claim: existing_claim(row, claim)? }
+        return Provision { strategy: .Reuse, path: row.path.clone(), branch: branch.clone(),
+            head: move head, claim: existing_claim(row, claim)? }
     }
     if tip.is_some() && req.source is .New {
         fail Problem { code: "branch_exists", message: "Branch exists. Press Esc then b to reopen it." }
@@ -129,7 +131,33 @@ fn plan_add(t: Tree, req: Request) -> Provision needs { std.sys.Fs, std.sys.Proc
     if (std.sys.Fs.exists(req.path) ?? true) || trees.any({ row => row.path == target }) {
         fail already_exists(req.path)
     }
-    Provision { strategy: if tip.is_some() { .Attach } else { .Create }, path: move target, head: move head, claim: move claim }
+    Provision { strategy: if tip.is_some() { .Attach } else { .Create }, path: move target,
+        branch: branch.clone(), head: move head, claim: move claim }
+}
+
+// A hook or local setup helper can change a checkout even when it exits zero.
+// Match by destination and report what Git kept. Never repair or reset it here.
+priv fn verify_provision(repo: str, mut plan: Provision) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    for row in read_trees(repo) {
+        if row.path != plan.path { continue }
+        let expected: Option<str> = if plan.claim.owner.is_empty() { .None } else { .Some(plan.claim.reason()) }
+        if row.branch != plan.branch || row.head != plan.head || row.lock != expected ||
+            (try check_reuse(row, plan.claim.owner)).is_err() {
+            plan.branch = row.branch.clone()
+            plan.head = row.head.clone()
+            plan.claim = row.claim()
+            plan.setup = .CheckoutFailed
+        }
+        return
+    }
+    if !(plan.setup is .NotRun) { fail checkout_changed(plan.path) }
+    fail Problem { code: "add_failed", message: "Git did not create the expected worktree", path: plan.path.clone(),
+        hint: "Check git worktree list, branch state and destination before retrying." }
+}
+
+priv fn setup_provision(repo: str, mut plan: Provision) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    plan.setup = include_files(repo, plan.path, plan.strategy is .Reuse)
+    if !(plan.setup is .NotConfigured) { verify_provision(repo, mut plan)? }
 }
 
 fn provision(t: Tree, req: Request, preview: bool = false) -> Provision needs { std.sys.Process, std.sys.Fs } fails { Problem } {
@@ -138,22 +166,22 @@ fn provision(t: Tree, req: Request, preview: bool = false) -> Provision needs { 
     defer std.sys.Fs.Lock.release(move guard)
     let plan = plan_add(t, req)?
     if plan.strategy is .Reuse {
-        plan.setup = include_files(t.repo, plan.path, true)
+        setup_provision(t.repo, mut plan)?
         return plan
     }
     let args: Vec<str> = ["worktree", "add", "--no-guess-remote"]
-    if !req.owner.is_empty() {
+    if !plan.claim.owner.is_empty() {
         args.push("--lock")
         args.push("--reason")
         args.push(plan.claim.reason())
     }
     if plan.strategy is .Create {
         args.push("-b")
-        args.push(req.branch.clone())
+        args.push(plan.branch.clone())
     }
     args.push("--")
     args.push(plan.path.clone())
-    args.push(if plan.strategy is .Create { plan.head.clone() } else { req.branch.clone() })
+    args.push(if plan.strategy is .Create { plan.head.clone() } else { plan.branch.clone() })
 
     // Different repositories can share a basename and therefore a destination.
     // Keep the destination absent until Git creates it, so a failed add is retryable.
@@ -163,18 +191,8 @@ fn provision(t: Tree, req: Request, preview: bool = false) -> Provision needs { 
     defer std.sys.Fs.close_quiet(move reservation)
     if std.sys.Fs.exists(plan.path) ?? true { fail already_exists(plan.path) }
     let result = try git(t.repo, args)
-    let complete = result is .Ok(out) && ok(out)
-    for row in read_trees(t.repo) {
-        if row.path != plan.path || row.branch != req.branch { continue }
-        let expected: Option<str> = if req.owner.is_empty() { .None } else { .Some(plan.claim.reason()) }
-        if !complete || row.head != plan.head || row.lock != expected {
-            plan.setup = .CheckoutFailed
-        } else {
-            let _ = linked_metadata(row)?
-            plan.setup = include_files(t.repo, row.path, false)
-        }
-        return plan
-    }
-    fail Problem { code: "add_failed", message: "Git did not create the expected worktree", path: plan.path.clone(),
-        hint: "Check git worktree list, branch state and destination before retrying." }
+    verify_provision(t.repo, mut plan)?
+    if !(result is .Ok(out) && ok(out)) { plan.setup = .CheckoutFailed }
+    if plan.setup is .NotRun { setup_provision(t.repo, mut plan)? }
+    plan
 }

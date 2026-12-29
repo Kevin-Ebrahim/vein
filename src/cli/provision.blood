@@ -23,11 +23,12 @@ fn ensure_command(o: Options, branch: str, home: str) -> Reply needs { std.sys.F
     let action = match plan.strategy { .Create => "create", .Attach => "attach", .Reuse => "reuse" }
     let data = Workspace {
         action: action.clone(), changed: !o.dry_run && !(plan.strategy is .Reuse), dry_run: o.dry_run,
-        branch: branch.clone(), path: plan.path.clone(), head: plan.head.clone(), owner: plan.claim.owner.clone(), reserved: plan.claim.reserved.clone(),
+        branch: plan.branch.clone(), path: plan.path.clone(), head: plan.head.clone(), owner: plan.claim.owner.clone(), reserved: plan.claim.reserved.clone(),
         setup: plan.setup.label(),
     }
     let prefix = if o.dry_run { "Would " } else { "" }
-    let text = "$prefix$action ${display(branch)} · ${display(plan.path)}\n"
+    let label = if plan.branch.is_empty() { "detached" } else { display(plan.branch) }
+    let text = "$prefix$action $label · ${display(plan.path)}\n"
     let reserved = if o.dry_run { "Would reserve" } else { "Reserved" }
     for p in data.reserved { text.push("  $reserved ${display(p)}\n") }
     response("ensure", o.json, move data, text, plan.setup.issue(plan.path))

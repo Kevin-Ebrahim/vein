@@ -16,8 +16,8 @@ fn Setup.label(s: Setup) -> str {
 
 fn Setup.issue(s: Setup, path: str) -> Option<Problem> {
     match s {
-        .CheckoutFailed => .Some(Problem { code: "partial", message: "Git created a checkout but did not finish cleanly",
-            path: path.clone(), hint: "Review Git status and checkout hooks before using it." }),
+        .CheckoutFailed => .Some(Problem { code: "partial", message: "Checkout did not finish cleanly or changed during setup",
+            path: path.clone(), hint: "Review Git status, worktree locks and checkout hooks before using it." }),
         .Failed | .Pending => .Some(Problem { code: "partial", message: "Worktree exists but local setup needs attention",
             path: path.clone(), hint: "Check .worktreeinclude and t3-worktree-include, then run vein setup PATH with the same owner." }),
         .NotRun | .Ready | .NotConfigured => .None,
@@ -50,5 +50,9 @@ fn setup_existing(t: Tree, owner: str) -> Setup needs { std.sys.Process, std.sys
     defer std.sys.Fs.Lock.release(move guard)
     let row = revalidate(t)?
     check_reuse(row, owner)?
-    include_files(row.repo, row.path, false)
+    let state = include_files(row.repo, row.path, false)
+    if state is .NotConfigured { return state }
+    let .Ok(fresh) = try revalidate(row) else { return .CheckoutFailed }
+    if fresh.lock != row.lock || (try check_reuse(fresh, owner)).is_err() { return .CheckoutFailed }
+    state
 }

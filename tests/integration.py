@@ -61,6 +61,53 @@ class VeinCLI(unittest.TestCase):
         helper.write_text("#!/bin/sh\nset -eu\n" + dedent(script))
         helper.chmod(0o700)
 
+    def install_checkout_hook(self, script):
+        hook = self.repo / ".git/hooks/post-checkout"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nset -eu\n" + dedent(script))
+        hook.chmod(0o700)
+
+    def test_partial_creation_reports_the_commit_and_claim_left_by_a_hook(self):
+        self.install_helper('touch "$HOME/helper-ran"')
+        self.install_checkout_hook("""
+            git -c user.name=Test -c user.email=test@example.invalid commit -qm generated --allow-empty
+            git worktree unlock "$PWD"
+        """)
+        data = self.vein(
+            "ensure", "topic", "--owner", "first", "--reserve", "src", status=3, error="partial"
+        )
+        self.assertEqual(data["setup"], "checkout_failed")
+        self.assertEqual(data["head"], self.git("rev-parse", "topic"))
+        self.assertNotEqual(data["head"], self.git("rev-parse", "main"))
+        self.assertEqual((data["owner"], data["reserved"]), ("", []))
+        self.assertFalse((self.home / "helper-ran").exists())
+
+    def test_hook_removing_index_blocks_setup_before_it_runs(self):
+        self.install_helper('touch "$HOME/helper-ran"')
+        self.install_checkout_hook('rm "$(git rev-parse --git-path index)"')
+        data = self.vein("ensure", "topic", status=3, error="partial")
+        self.assertEqual(data["setup"], "checkout_failed")
+        self.assertFalse((self.home / "helper-ran").exists())
+        self.vein("ensure", "topic", status=1, error="incomplete_checkout")
+
+    def test_helper_changing_the_branch_is_not_reported_as_ready(self):
+        self.install_helper("""
+            cd "$T3CODE_WORKTREE_PATH"
+            git branch -m renamed
+        """)
+        data = self.vein("ensure", "topic", status=3, error="partial")
+        self.assertEqual((data["setup"], data["branch"]), ("checkout_failed", "renamed"))
+        self.assertEqual(self.vein("path", "renamed")["path"], data["path"])
+
+    def test_reuse_checks_the_index_after_the_helper_preview(self):
+        self.vein("ensure", "topic")
+        self.install_helper("""
+            cd "$T3CODE_WORKTREE_PATH"
+            touch "$(git rev-parse --git-path index.lock)"
+        """)
+        data = self.vein("ensure", "topic", status=3, error="partial")
+        self.assertEqual((data["action"], data["setup"]), ("reuse", "checkout_failed"))
+
     def test_lifecycle_through_symlinked_workspace(self):
         storage = self.home / "workspace storage"
         storage.mkdir()
@@ -123,6 +170,16 @@ class VeinCLI(unittest.TestCase):
         for command in ("path", "ensure"):
             with self.subTest(command=command):
                 self.vein(command, "topic", status=1, error="ambiguous")
+
+    def test_explicit_setup_rechecks_the_claim_after_the_helper(self):
+        created = self.vein("ensure", "topic", "--owner", "first")
+        self.install_helper("""
+            cd "$T3CODE_WORKTREE_PATH"
+            git worktree unlock "$PWD"
+        """)
+        data = self.vein("setup", created["path"], "--owner", "first", status=3, error="partial")
+        self.assertEqual(data["setup"], "checkout_failed")
+        self.assertEqual(self.vein("path", "topic")["owner"], "")
 
 
 if __name__ == "__main__":
