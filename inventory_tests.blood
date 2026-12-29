@@ -1,0 +1,51 @@
+namespace vein
+
+test "a partial scan reports failed roots and keeps sorted, deduplicated checkout paths" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let absent = temp.join("absent")?
+        let empty = inventory(root)
+        assert empty.trees.is_empty() && empty.failures.is_empty()
+        assert inventory(absent).failures.contains(absent)
+        let bad = temp.join("broken")?
+        std.sys.Fs.create_dir(bad)?
+        std.sys.write_text(std.path.join(bad, ".git"), "gitdir: nowhere\n")?
+        let z = temp.join("zeta")?
+        init_repo(z)?
+        let a = temp.join("a repo")?
+        init_repo(a)?
+        let linked = temp.join("linked\ntrail � ")?
+        assert create_tree(read_trees(a)[0], "feat/search", linked).is_empty()
+        std.sys.write_text(std.path.join(linked, "two\nlines"), "test")?
+        std.sys.write_text(std.path.join(linked, "single"), "test")?
+        let light = inventory(root, true)
+        assert light.trees.len() == 3 && light.failures.len() == 1 && light.failures[0] == bad
+        for t in light.trees { assert t.changes.is_none() }
+        let full = inventory(root)
+        assert full.failures == light.failures
+        assert full.trees.len() == 3 && full.trees[0].path == a && full.trees[2].path == z
+        assert full.trees[1].path == linked && full.trees[1].changes == .Some(2)
+        assert full.trees[0].changes == .Some(0) && full.trees[2].changes == .Some(0)
+    }
+}
+
+test "a stale status path stays unknown without suppressing other checkouts" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("example")?
+        init_repo(repo)?
+        let absent = temp.join("gone")?
+        let report = Scan { trees: [
+            Tree { repo: repo.clone(), path: absent.clone() },
+            Tree { repo: repo.clone(), path: repo.clone() },
+        ] }
+        check_rows(mut report)
+        assert report.failures.len() == 1 && report.failures[0] == absent
+        assert report.trees[0].changes.is_none() && report.trees[1].changes == .Some(0)
+    }
+}

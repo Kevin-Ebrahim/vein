@@ -38,12 +38,16 @@ fn Tree.summary(t: Tree) -> str {
     "${t.status()}$suffix"
 }
 
-fn git(dir: str, words: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+fn git_command(dir: str, words: Vec<str>) -> std.sys.Command {
     let cmd = std.sys.command("git")
     std.sys.in_dir(mut cmd, dir)
     std.sys.arg(mut cmd, "--no-optional-locks")
     for word in words { std.sys.arg(mut cmd, word) }
-    std.sys.Process.run_status(cmd)?
+    cmd
+}
+
+fn git(dir: str, words: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Process.run_status(git_command(dir, words))?
 }
 
 fn ok(out: std.sys.Output) -> bool {
@@ -73,57 +77,148 @@ fn parse_trees(data: str) -> Vec<Tree> {
     trees
 }
 
+struct Scan {
+    trees: Vec<Tree> = [],
+    failures: Vec<str> = [],
+}
+
+// Time limits apply only to inventory probes, never to a write in progress.
+fn probe(dir: str, words: Vec<str>) -> std.sys.Command {
+    let cmd = git_command(dir, words)
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    cmd
+}
+
+fn registry(dir: str) -> std.sys.Command {
+    probe(dir, ["worktree", "list", "--porcelain", "-z"])
+}
+
+fn registry_entries(out: std.sys.BytesOutput) -> Vec<Tree> {
+    if out.status != .Code(0) || out.truncated || out.timed_out { return [] }
+    // Refuse unrepresentable paths without confusing a real U+FFFD with lossy decoding.
+    let .Ok(data) = try std.text.from_utf8_slice(out.stdout.view_of()) else { return [] }
+    if !data.ends_with("\0\0") { return [] }
+    parse_trees(data)
+}
+
 fn read_trees(dir: str) -> Vec<Tree> needs { std.sys.Process } {
-    let .Ok(out) = try git(dir, ["worktree", "list", "--porcelain", "-z"]) else { return [] }
-    if !ok(out) || out.stdout.contains("�") { return [] }
-    parse_trees(out.stdout)
+    let .Ok(out) = try std.sys.run_bytes(registry(dir), 0) else { return [] }
+    registry_entries(out)
 }
 
-fn changes(dir: str) -> Option<u64> needs { std.sys.Process } {
-    let .Ok(out) = try git(dir, ["status", "--porcelain=v1", "--no-renames", "--untracked-files=normal"]) else { return .None }
-    if !ok(out) { return .None }
-    .Some(out.stdout.lines().len())
-}
-
-fn discover(root: str, depth: u64, mut dirs: Vec<str>) needs { std.sys.Fs } {
-    if std.sys.Fs.exists(std.path.join(root, ".git")) ?? false {
+fn discover(root: str, depth: u64, mut dirs: Vec<str>, mut failures: Vec<str>) needs { std.sys.Fs } {
+    let .Ok(repo) = try std.sys.Fs.exists(std.path.join(root, ".git")) else {
+        failures.push(root.clone())
+        return
+    }
+    if repo {
         dirs.push(root.clone())
         return
     }
     if depth == 0 { return }
-    let entries = std.sys.Fs.list(root) ?? []
-    for e in entries {
+    let .Ok(list) = try std.sys.Fs.list_lossless(root) else {
+        failures.push(root.clone())
+        return
+    }
+    if !list.invalid.is_empty() { failures.push(root.clone()) }
+    for e in list.entries {
         if e.kind is .Dir && !e.name.starts_with(".") && e.name != "worktrees" && e.name != "node_modules" {
-            discover(std.path.join(root, e.name), depth - 1, mut dirs)
+            discover(std.path.join(root, e.name), depth - 1, mut dirs, mut failures)
         }
     }
+}
+
+fn ancestry(t: Tree, primary: Tree) -> Option<std.sys.Command> {
+    if t.primary() || primary.path != t.repo || t.branch.is_empty() || primary.head.is_empty() || t.head == primary.head { return .None }
+    .Some(probe(t.repo, ["merge-base", "--is-ancestor", t.head.clone(), primary.head.clone()]))
 }
 
 fn behind_primary(t: Tree, primary: Tree) -> bool needs { std.sys.Process } {
-    if t.path == t.repo || primary.path != t.repo || t.branch.is_empty() || primary.head.is_empty() || t.head == primary.head { return false }
-    let .Ok(out) = try git(t.repo, ["merge-base", "--is-ancestor", t.head.clone(), primary.head.clone()]) else { return false }
+    let .Some(cmd) = ancestry(t, primary) else { return false }
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return false }
     ok(out)
 }
 
-fn scan(root: str) -> Vec<Tree> needs { std.sys.Process, std.sys.Fs } {
-    let dirs: Vec<str> = []
-    discover(root, 2, mut dirs)
-    dirs.sort()
-    let trees: Vec<Tree> = []
-    let seen: Set<str> = Set.new()
-    for dir in dirs {
-        let entries = read_trees(dir)
-        if entries.is_empty() || !seen.insert(entries[0].repo.clone()) { continue }
-        for t in entries {
-            let row = t.clone()
-            if !row.missing {
-                row.changes = changes(row.path)
-                row.behind = behind_primary(row, entries[0])
-            }
-            trees.push(move row)
+// Input order is stable even when Git finishes out of order. A failed slot
+// cannot discard another repo's results. A failed window leaves all slots unknown.
+fn run_queries(queries: Vec<std.sys.Command>) -> Vec<std.sys.BytesOutput> needs { std.sys.Process } {
+    std.sys.run_capture_batch(queries, 4) ?? []
+}
+
+fn change_count(out: std.sys.BytesOutput) -> Option<u64> {
+    if out.status != .Code(0) || out.truncated || out.timed_out { return .None }
+    let bytes = out.stdout
+    if !bytes.is_empty() && bytes[bytes.len() - 1] != 0 { return .None }
+    let count = 0u64
+    for b in bytes { if b == 0 { count += 1 } }
+    .Some(count)
+}
+
+@derive(Copy)
+struct Checks {
+    row: u64,
+    status: u64,
+    compare: Option<u64> = .None,
+}
+
+fn check_rows(mut result: Scan) needs { std.sys.Process } {
+    let queries: Vec<std.sys.Command> = []
+    let checks: Vec<Checks> = []
+    let primary = 0u64
+    for i in 0..result.trees.len() {
+        let t = result.trees[i]
+        if t.repo != result.trees[primary].repo { primary = i }
+        if t.missing { continue }
+        let check = Checks { row: i, status: queries.len() }
+        queries.push(probe(t.path, ["--git-dir=${t.path}/.git", "--work-tree=${t.path}",
+            "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal", "--ignore-submodules=none"]))
+        if ancestry(t, result.trees[primary]) is .Some(cmd) {
+            check.compare = .Some(queries.len())
+            queries.push(move cmd)
         }
+        checks.push(move check)
     }
-    trees
+    let outputs = run_queries(queries)
+    for check in checks {
+        let i = check.row
+        result.trees[i].changes = if check.status < outputs.len() { change_count(outputs[check.status]) } else { .None }
+        result.trees[i].behind = false
+        let failed = result.trees[i].changes.is_none()
+        if check.compare is .Some(j) {
+            if j >= outputs.len() || (outputs[j].status != .Code(0) && outputs[j].status != .Code(1)) {
+                failed = true
+            } else {
+                result.trees[i].behind = outputs[j].status == .Code(0)
+            }
+        }
+        if failed { result.failures.push(result.trees[i].path.clone()) }
+    }
+}
+
+fn inventory(root: str, fast: bool = false) -> Scan needs { std.sys.Process, std.sys.Fs } {
+    let result = Scan {}
+    let dirs: Vec<str> = []
+    discover(root, 2, mut dirs, mut result.failures)
+    dirs.sort()
+    let queries: Vec<std.sys.Command> = []
+    for dir in dirs { queries.push(registry(dir)) }
+    let outputs = run_queries(queries)
+    let seen: Set<str> = Set.new()
+    for i in 0..dirs.len() {
+        let entries = if i < outputs.len() { registry_entries(outputs[i]) } else { [] }
+        if entries.is_empty() {
+            result.failures.push(dirs[i].clone())
+            continue
+        }
+        if !seen.insert(entries[0].repo.clone()) { continue }
+        for t in move entries { result.trees.push(move t) }
+    }
+    if !fast { check_rows(mut result) }
+    result
+}
+
+fn scan(root: str) -> Vec<Tree> needs { std.sys.Process, std.sys.Fs } {
+    inventory(root).trees
 }
 
 test "porcelain keeps paths intact and recognises detached, locked and stale entries" {
