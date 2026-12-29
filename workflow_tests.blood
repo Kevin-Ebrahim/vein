@@ -1,17 +1,37 @@
 namespace vein
 
+fn init_repo(repo: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir(repo)?
+    assert ok(git(repo, ["init", "-b", "main"])?)
+    std.sys.write_text(std.path.join(repo, ".gitignore"), ".env\n")?
+    assert ok(git(repo, ["add", ".gitignore"])?)
+    assert ok(git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "-m", "initial"])?)
+}
+
+test "advancing the primary checkout makes an untouched branch behind" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("my repo")?
+        init_repo(repo)?
+        let start = scan(repo)
+        assert create_tree(start[0], "feat/topic", temp.join("topic")?).is_empty()
+        assert ok(git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "--allow-empty", "-m", "unrelated"])?)
+        let trees = scan(repo)
+        assert trees[1].summary() == "clean · behind"
+    }
+}
+
 test "create and remove a linked checkout without losing local files or the branch" {
     provide { std.sys.Host } {
         assert !redirected_git()
         let temp = std.r#test.TempDir.with_prefix("vein")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let repo = temp.join("my repo")?
-        std.sys.Fs.create_dir(repo)?
-        assert ok(git(repo, ["init", "-b", "main"])?)
-        std.sys.write_text(std.path.join(repo, ".gitignore"), ".env\n")?
-        assert ok(git(repo, ["add", ".gitignore"])?)
-        assert ok(git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-            "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "-m", "initial"])?)
+        init_repo(repo)?
         let start = scan(repo)
         assert start.len() == 1
         let path = destination(temp.path(), start[0].name(), "feat/nav")

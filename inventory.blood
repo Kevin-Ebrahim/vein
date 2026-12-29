@@ -8,7 +8,7 @@ struct Tree {
     locked: bool = false,
     missing: bool = false,
     status: str = "unknown",
-    merged: bool = false,
+    behind: bool = false,
 }
 
 fn Tree.name(t: Tree) -> str {
@@ -21,7 +21,7 @@ fn Tree.label(t: Tree) -> str {
 
 fn Tree.summary(t: Tree) -> str {
     if t.missing { return "missing" }
-    let suffix = if t.locked { " · locked" } else if t.merged { " · merged" } else { "" }
+    let suffix = if t.locked { " · locked" } else if t.behind { " · behind" } else { "" }
     "${t.status}$suffix"
 }
 
@@ -103,7 +103,7 @@ fn scan(root: str) -> Vec<Tree> needs { std.sys.Process, std.sys.Fs } {
                 row.status = changes(row.path)
                 if row.head != base && row.path != row.repo && !row.branch.is_empty() && !base.is_empty() {
                     if (try git(dir, ["merge-base", "--is-ancestor", row.head.clone(), base.clone()])) is .Ok(out) {
-                        row.merged = ok(out)
+                        row.behind = ok(out)
                     }
                 }
             }

@@ -30,7 +30,7 @@ Pass a repository or a directory containing repositories up to two levels deep. 
 | r | Rescan and keep the selection if possible |
 | ? / q | Show help or quit |
 
-The change count is the number of Git status entries with rename detection off. An untracked directory can count as one entry. A merged label means the linked commit is a strict ancestor of the primary checkout's current commit. Vein does not contact a remote or check PR status.
+The change count is the number of Git status entries with rename detection off. An untracked directory can count as one entry. A `behind` label means the linked commit is a strict ancestor of the primary checkout's current commit. Vein does not contact a remote or check PR status.
 
 New branches such as `feat/search` go under `~/Dev/worktrees/<repo>/feat-search`. The new checkout starts at the selected commit and excludes uncommitted changes. Existing branches and destinations are left alone. If the primary checkout has a `.worktreeinclude`, Vein calls the optional `t3-worktree-include` helper. A helper failure leaves the new checkout in place.
 
