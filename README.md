@@ -22,6 +22,7 @@ Pass a repository or a directory containing repositories up to two levels deep. 
 | ↑ ↓ or j k | Move the selection |
 | g / G | Jump to the first or last result |
 | / | Filter by repository, branch or path. Enter accepts and Esc clears |
+| Space | Inspect the selected worktree. Space or Esc returns to the filtered list |
 | Enter | Open the checkout in Neovim |
 | t | Start a shell in the checkout. Use exit to return to the original shell |
 | n | Create a branch and worktree from the selected commit |
@@ -31,7 +32,13 @@ Pass a repository or a directory containing repositories up to two levels deep. 
 | r | Rescan and keep the selection if possible |
 | ? / q | Show help or quit |
 
-The change count is the number of Git status entries with rename detection off. An untracked directory can count as one entry. A `behind` label means the linked commit is a strict ancestor of the primary checkout's current commit. Vein does not contact a remote or check PR status.
+## Worktree details
+
+Press Space to see the latest commit, ahead and behind counts relative to the primary checkout, upstream tracking, disk usage, removal blockers and file paths. Use ↑ ↓ or j k to scroll, g / G for the first or last line and r to refresh the selected checkout. Disk usage and ignored paths are loaded on demand. Upstream status uses local Git refs and reflects the last fetch for remote branches.
+
+Changed paths use Git’s two status columns for the index and working tree. `??` marks untracked files. Ignored paths appear separately. The change count is the number of Git status entries with rename detection off. An untracked directory can count as one entry. A `behind` label means the linked commit is a strict ancestor of the primary checkout's current commit. Vein does not contact a remote or check PR status.
+
+## Creating and removing worktrees
 
 New branches such as `feat/search` go under `~/Dev/worktrees/<repo>/feat-search`. The new checkout starts at the selected commit and excludes uncommitted changes. Use `b` to reopen a branch after removal. The picker excludes branches already checked out and starts the worktree at the chosen branch’s own tip. Neither action overwrites an existing destination. If the primary checkout has a `.worktreeinclude`, Vein calls the optional `t3-worktree-include` helper. A helper failure leaves the new checkout in place.
 
@@ -39,6 +46,6 @@ Removal keeps the branch. Vein refuses primary, locked, detached, missing and di
 
 ## Explore the Blood code
 
-Start with `parse_trees` in `inventory.blood`. It turns Git's NUL-delimited records into rows without touching the filesystem. Compare it with `scan`, whose typed effects declare filesystem and process access. The keyboard handler and renderer live in `browser.blood`, Git operations in `actions.blood`, and terminal setup and launching in `main.blood`.
+Start with `parse_trees` in `inventory.blood`. It turns Git's NUL-delimited records into rows without touching the filesystem. Compare it with `scan`, whose typed effects declare filesystem and process access. The keyboard handler in `browser.blood` opens the branch picker in `branches.blood` and the inspector in `details.blood`. Worktree creation and removal live in `actions.blood`, and terminal setup and launching in `main.blood`.
 
-Run `blood test` for parser, filtering, rendering and worktree tests. The end-to-end test creates a temporary Git repository. Run `blood check` and `blood lint` to check the whole package.
+Run `blood test` for parser, filtering, rendering and worktree tests. The end-to-end tests create temporary Git repositories. Run `blood check` and `blood lint` to check the whole package.

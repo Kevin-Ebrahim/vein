@@ -88,3 +88,36 @@ test "filter by branch and show an empty result in a small terminal" {
     app.draw { mut v => draw(b, mut v) }
     assert app.contains("No matching worktrees")
 }
+
+test "details compare the selected branch and explain ignored files without losing the filter" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("example")?
+        init_repo(repo)?
+        let path = temp.join("linked")?
+        assert create_tree(scan(repo)[0], "feat/nav", path).is_empty()
+        assert ok(git(path, ["branch", "--set-upstream-to=main"])?)
+        advance(repo)?
+        let b = Browser { root: repo.clone(), trees: scan(repo), query: "nav" }
+        filter(mut b, "")
+        std.sys.write_text(std.path.join(path, ".env"), "hidden value")?
+        press(mut b, ' ')
+        let app = tui.TestApp.new<Msg>(80, 20)
+        app.draw { mut v => draw(b, mut v) }
+        assert app.contains("initial") && app.contains("main · 0 ahead · 1 behind")
+        assert app.contains("main · behind 1") && app.contains("Disk")
+        assert app.contains("Ignored files present") && app.contains(".env") && !app.contains("hidden value")
+        std.sys.write_text(std.path.join(path, "new file"), "data")?
+        press(mut b, 'r')
+        let small = tui.TestApp.new<Msg>(44, 10)
+        press(mut b, 'G')
+        small.draw { mut v => draw(b, mut v) }
+        assert small.contains("?? new file") && small.contains(".env")
+        press(mut b, terminal.KEY_ESCAPE)
+        assert b.mode is .Browse && b.query == "nav" && b.trees[b.visible[b.cursor]].path == path
+        app.draw { mut v => draw(b, mut v) }
+        assert app.contains("1 changed · behind")
+    }
+}

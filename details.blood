@@ -1,0 +1,126 @@
+namespace vein
+
+struct DetailLine {
+    label: str,
+    value: str,
+}
+
+struct Details {
+    lines: Vec<DetailLine> = [],
+    cursor: u64 = 0,
+}
+
+fn Details.add(mut d: Details, label: str, value: str) {
+    d.lines.push(DetailLine { label: label.clone(), value: value.clone() })
+}
+
+fn latest_commit(t: Tree) -> str needs { std.sys.Process } {
+    if t.head.is_empty() || t.head.replace("0", "").is_empty() { return "No commits yet" }
+    let .Ok(out) = try git(t.repo, ["log", "-1", "--no-show-signature", "--format=%h · %cs · %s", t.head.clone(), "--"]) else { return "unavailable" }
+    if !ok(out) { return "unavailable" }
+    out.stdout.trim()
+}
+
+fn comparison(t: Tree, primary: Tree) -> str needs { std.sys.Process } {
+    if t.path == t.repo { return "This checkout" }
+    if primary.path != t.repo || primary.head.is_empty() || t.head.is_empty() { return "unavailable" }
+    let .Ok(out) = try git(t.repo, ["rev-list", "--left-right", "--count", "${t.head}...${primary.head}", "--"]) else { return "unavailable" }
+    let counts = out.stdout.trim().split("\t")
+    if !ok(out) || counts.len() != 2 { return "unavailable" }
+    "${primary.label()} · ${counts[0]} ahead · ${counts[1]} behind"
+}
+
+fn tracking(t: Tree) -> str needs { std.sys.Process } {
+    if t.branch.is_empty() { return "Detached HEAD" }
+    let .Ok(out) = try git(t.repo, ["for-each-ref", "--format=%(upstream:short)%00%(upstream:track,nobracket)",
+        "refs/heads/${t.branch}"]) else { return "unavailable" }
+    if !ok(out) { return "unavailable" }
+    let fields = out.stdout.trim().split("\0")
+    if fields.is_empty() || fields[0].is_empty() { return "Not configured" }
+    let state = if fields.len() < 2 || fields[1].is_empty() { "up to date" } else { fields[1].clone() }
+    "${fields[0]} · $state"
+}
+
+fn inspect_files(mut d: Details, mut t: Tree) needs { std.sys.Process } {
+    let .Some(data) = local_files(t.path) else {
+        d.add("Removal", removal_block(t))
+        d.add("Changes", "Cannot read Git status")
+        return
+    }
+    let changes: Vec<str> = []
+    let ignored: Vec<str> = []
+    for entry in data.split("\0") {
+        if entry.starts_with("!! ") { ignored.push(entry[3..].clone()) }
+        else if !entry.is_empty() { changes.push(entry.clone()) }
+    }
+    t.status = change_count(changes.len())
+    let block = removal_block(t)
+    if block.is_empty() && !ignored.is_empty() { block = "Ignored files present" }
+    d.add("Removal", if block.is_empty() { "No blockers found" } else { block })
+    d.add("Changes", t.status)
+    for entry in changes { d.add("", entry) }
+    if !ignored.is_empty() {
+        d.add("Ignored", "${ignored.len()} protected")
+        for path in ignored { d.add("", path) }
+    }
+}
+
+fn inspect(mut selected: Tree) -> Details needs { std.sys.Process } {
+    let d = Details {}
+    let trees = read_trees(selected.repo)
+    for row in trees {
+        if row.path != selected.path || row.branch != selected.branch { continue }
+        selected = row.clone()
+        if row.missing {
+            d.add("Removal", removal_block(row))
+            return d
+        }
+        d.add("Commit", latest_commit(row))
+        d.add("Primary", comparison(row, trees[0]))
+        d.add("Upstream", tracking(row))
+        d.add("Disk", disk_usage(row.path))
+        selected.behind = behind_primary(row, trees[0])
+        inspect_files(mut d, mut selected)
+        return d
+    }
+    selected.status = "unknown"
+    selected.behind = false
+    d.add("Checkout", "Unavailable or changed. Refresh the list.")
+    d
+}
+
+fn draw_details(t: Tree, d: Details, mut v: tui.View<Msg>) {
+    let accent = ui.tokens.PackedColor.hex(0xff718b)
+    let subtle = ui.tokens.PackedColor.hex(0x96a1b5)
+    let height = v.height().to_u64()
+    let room = if height > 7 { height - 7 } else { 1u64 }
+    let count = d.lines.len()
+    let start = window_start(d.cursor, count, room)
+    let end = std.num.min(count, start + room)
+    let scroll = count > room
+    v.col(.{ width: .Fill, height: .Fill, padding: .all(1) }) { mut v =>
+        v.row(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
+            v.text_untrusted(" ◆ ${t.name()}  /  ${t.label()}", .{ width: .Fill, foreground: accent, bold: true })
+            if scroll { v.text(" ${d.cursor+1} / $count ") }
+        }
+        v.text_untrusted(" ${t.path}", .{ width: .Fill, foreground: subtle, cut: .Left })
+        v.spacer(.Fill, .Fixed(1))
+        v.col(.{ width: .Fill, height: .Fill, clip: true }) { mut v =>
+            for i in start..end {
+                let line = d.lines[i]
+                let selected = scroll && d.cursor == i
+                let bg = if selected { ui.tokens.PackedColor.hex(0x352836) } else { ui.tokens.PackedColor.default() }
+                v.row(.{ width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
+                    if !line.label.is_empty() {
+                        v.text(" ${line.label}", .{ width: .Fixed(11), foreground: subtle, bold: true })
+                    } else {
+                        v.spacer(.Fixed(3), .Fixed(1))
+                    }
+                    v.text_untrusted(line.value, .{ width: .Fill, cut: .Middle })
+                }
+            }
+        }
+        v.spacer(.Fill, .Fixed(1))
+        v.text(if scroll { " esc back   ↑↓ scroll   r refresh" } else { " esc back   r refresh" }, .{ foreground: accent, bold: true })
+    }
+}

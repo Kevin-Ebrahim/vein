@@ -1,7 +1,7 @@
 namespace vein
 
 @derive(Copy)
-enum Mode { Browse, Search, New, Existing, Confirm, Help }
+enum Mode { Browse, Search, New, Existing, Details, Confirm, Help }
 
 @derive(Copy)
 enum Msg { Redraw }
@@ -17,6 +17,7 @@ struct Browser {
     note: str = "",
     launch: str = "",
     branch: str = "",
+    details: Details = Details {},
     picker: BranchPicker = BranchPicker {},
 }
 
@@ -57,11 +58,37 @@ fn add_checkout(mut b: Browser, branch: str, source: BranchSource) needs { std.s
     }
 }
 
+fn navigate(mut cursor: u64, count: u64, code: u32) {
+    if count == 0 { return }
+    if code == 'j' || code == terminal.KEY_DOWN {
+        if cursor + 1 < count { cursor += 1 }
+    } else if code == 'k' || code == terminal.KEY_UP {
+        if cursor > 0 { cursor -= 1 }
+    } else if code == 'g' { cursor = 0 }
+    else if code == 'G' { cursor = count - 1 }
+}
+
+fn window_start(cursor: u64, count: u64, room: u64) -> u64 {
+    let last_start = if count > room { count - room } else { 0u64 }
+    if cursor > room / 2 { std.num.min(last_start, cursor - room / 2) } else { 0u64 }
+}
+
 fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action needs { std.sys.Process, std.sys.Fs } {
     let .Key { code, mods, kind, .. } = ev else { return .None }
     if kind == terminal.KEY_RELEASE || (mods != 0 && mods != terminal.MOD_SHIFT) { return .None }
     b.note = ""
     if b.mode is .Help { b.mode = .Browse; return .Redraw }
+    if b.mode is .Details {
+        if code == terminal.KEY_ESCAPE || code == ' ' || code == 'q' {
+            b.mode = .Browse
+            b.details = Details {}
+        } else if code == 'r' {
+            b.details = inspect(mut b.trees[b.visible[b.cursor]])
+        } else {
+            navigate(mut b.details.cursor, b.details.lines.len(), code)
+        }
+        return .Redraw
+    }
     if b.mode is .Confirm {
         b.mode = .Browse
         if code == 'y' && kind == terminal.KEY_PRESS {
@@ -128,22 +155,20 @@ fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action needs { std.sys.Proc
         narrow(mut b.picker)
         b.mode = .Existing
     }
-    else if code == 's' { b.note = disk_usage(b.trees[b.visible[b.cursor]].path) }
+    else if code == ' ' {
+        b.details = inspect(mut b.trees[b.visible[b.cursor]])
+        b.mode = .Details
+    }
+    else if code == 's' { b.note = "Disk usage  ${disk_usage(b.trees[b.visible[b.cursor]].path)}" }
     else if code == 'd' {
         b.note = removal_block(b.trees[b.visible[b.cursor]])
         if b.note.is_empty() { b.mode = .Confirm }
     }
-    else if code == 'j' || code == terminal.KEY_DOWN {
-        if b.cursor + 1 < b.visible.len() { b.cursor += 1 }
-    } else if code == 'k' || code == terminal.KEY_UP {
-        if b.cursor > 0 { b.cursor -= 1 }
-    } else if code == 'g' { b.cursor = 0 }
-    else if code == 'G' { b.cursor = b.visible.len() - 1 }
     else if code == terminal.KEY_ENTER || code == 't' {
         if b.trees[b.visible[b.cursor]].missing { b.note = "Checkout is missing"; return .Redraw }
         b.launch = if code == 't' { "shell" } else { "nvim" }
         return .Quit
-    }
+    } else { navigate(mut b.cursor, b.visible.len(), code) }
     .Redraw
 }
 
@@ -156,11 +181,14 @@ fn draw(b: Browser, mut v: tui.View<Msg>) {
         draw_picker(b, mut v)
         return
     }
+    if b.mode is .Details {
+        draw_details(b.trees[b.visible[b.cursor]], b.details, mut v)
+        return
+    }
     let count = b.visible.len()
     let position = if count == 0 { 0u64 } else { b.cursor + 1 }
     let room = if height > 7 { height - 7 } else { 1u64 }
-    let last_start = if count > room { count - room } else { 0u64 }
-    let start = if b.cursor > room / 2 { std.num.min(last_start, b.cursor - room / 2) } else { 0u64 }
+    let start = window_start(b.cursor, count, room)
     let end = std.num.min(count, start + room)
     let repo_width: u16 = std.num.min(25u16, width / 3)
     let status_width: u16 = if width >= 68 { 22 } else { 12 }
@@ -175,6 +203,7 @@ fn draw(b: Browser, mut v: tui.View<Msg>) {
             if b.mode is .Help {
                 v.text(" ↑ ↓  j k    Move     g / G    First / last")
                 v.text(" /   Search by repository, branch or path")
+                v.text(" Space   Inspect worktree details")
                 v.text(" ↵   Open Neovim      t   Open shell")
                 v.text(" n   New branch from selected commit")
                 v.text(" b   Add worktree for a local branch")
@@ -217,10 +246,11 @@ fn draw(b: Browser, mut v: tui.View<Msg>) {
         } else if !b.note.is_empty() {
             v.text(" ${display(b.note)}", .{ foreground: accent, width: .Fill })
         } else if !b.query.is_empty() {
-            v.text(" /${b.query}    esc clear   ↵ nvim   t shell   q quit", .{ foreground: accent })
+            v.text(" /${b.query}    esc clear   space details   ↵ nvim   q quit", .{ foreground: accent })
         } else {
-            let keys = if width >= 76 { " / search   ↵ nvim   t shell   n new   b branch   d remove   ? help   q quit" }
-                else { " / search   ↵ nvim   ? help   q quit" }
+            let keys = if width >= 79 { " / search  space details  ↵ nvim  t shell  n new  b branch  d remove  ? help" }
+                else if width >= 51 { " / search  space details  ↵ nvim  ? help  q quit" }
+                else { " space details  / search  ? help" }
             v.text(keys, .{ bold: true, width: .Fill })
         }
     }

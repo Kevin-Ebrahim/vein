@@ -65,12 +65,14 @@ fn read_trees(dir: str) -> Vec<Tree> needs { std.sys.Process } {
     parse_trees(out.stdout)
 }
 
+fn change_count(count: u64) -> str {
+    if count == 0 { "clean" } else { "$count changed" }
+}
+
 fn changes(dir: str) -> str needs { std.sys.Process } {
     let .Ok(out) = try git(dir, ["status", "--porcelain=v1", "--no-renames", "--untracked-files=normal"]) else { return "unknown" }
     if !ok(out) { return "unknown" }
-    if out.stdout.is_empty() { return "clean" }
-    let count = out.stdout.lines().len()
-    "$count changed"
+    change_count(out.stdout.lines().len())
 }
 
 fn discover(root: str, depth: u64, mut dirs: Vec<str>) needs { std.sys.Fs } {
@@ -87,6 +89,12 @@ fn discover(root: str, depth: u64, mut dirs: Vec<str>) needs { std.sys.Fs } {
     }
 }
 
+fn behind_primary(t: Tree, primary: Tree) -> bool needs { std.sys.Process } {
+    if t.path == t.repo || primary.path != t.repo || t.branch.is_empty() || primary.head.is_empty() || t.head == primary.head { return false }
+    let .Ok(out) = try git(t.repo, ["merge-base", "--is-ancestor", t.head.clone(), primary.head.clone()]) else { return false }
+    ok(out)
+}
+
 fn scan(root: str) -> Vec<Tree> needs { std.sys.Process, std.sys.Fs } {
     let dirs: Vec<str> = []
     discover(root, 2, mut dirs)
@@ -96,16 +104,11 @@ fn scan(root: str) -> Vec<Tree> needs { std.sys.Process, std.sys.Fs } {
     for dir in dirs {
         let entries = read_trees(dir)
         if entries.is_empty() || !seen.insert(entries[0].repo.clone()) { continue }
-        let base = entries[0].head.clone()
         for t in entries {
             let row = t.clone()
             if !row.missing {
                 row.status = changes(row.path)
-                if row.head != base && row.path != row.repo && !row.branch.is_empty() && !base.is_empty() {
-                    if (try git(dir, ["merge-base", "--is-ancestor", row.head.clone(), base.clone()])) is .Ok(out) {
-                        row.behind = ok(out)
-                    }
-                }
+                row.behind = behind_primary(row, entries[0])
             }
             trees.push(move row)
         }
