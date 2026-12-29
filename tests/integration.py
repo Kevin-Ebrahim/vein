@@ -7,6 +7,7 @@ import select
 import subprocess
 import sys
 import termios
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -68,6 +69,35 @@ class VeinCLI(unittest.TestCase):
         hook.parent.mkdir(exist_ok=True)
         hook.write_text("#!/bin/sh\nset -eu\n" + dedent(script))
         hook.chmod(0o700)
+
+    def test_retry_waits_for_a_surviving_checkout_hook(self):
+        self.install_checkout_hook("""
+            touch "$HOME/started"
+            while [ ! -e "$HOME/finish" ]; do sleep 0.02; done
+            git -c user.name=Test -c user.email=test@example.invalid commit --allow-empty -qm hook
+        """)
+        args = ("ensure", "topic", "--owner", "first")
+        with subprocess.Popen([VEIN, "--json", *args], cwd=self.repo, env=self.env,
+                              stdout=subprocess.DEVNULL) as first:
+            try:
+                for _ in range(200):
+                    if (self.home / "started").exists():
+                        break
+                    time.sleep(0.02)
+                self.assertTrue((self.home / "started").exists())
+                first.kill()
+                first.wait(timeout=5)
+                self.vein(*args, status=4, error="busy")
+            finally:
+                (self.home / "finish").touch()
+        for _ in range(200):
+            result = subprocess.run([VEIN, "--json", *args], cwd=self.repo, env=self.env,
+                                    capture_output=True, timeout=5)
+            if result.returncode != 4:
+                break
+            time.sleep(0.02)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(json.loads(result.stdout)["data"]["head"], self.git("rev-parse", "topic"))
 
     def test_partial_creation_reports_the_commit_and_claim_left_by_a_hook(self):
         self.install_helper('touch "$HOME/helper-ran"')

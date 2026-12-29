@@ -63,6 +63,10 @@ fn writer(repo: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Process } fa
     let .Some(lock) = move result else {
         fail Problem { code: "busy", message: "Another Vein operation is running", hint: "Retry after it completes.", path: repo.clone() }
     }
+    errdefer std.sys.Fs.Lock.release(move lock)
+    // The add child can outlive Vein while a checkout hook is running.
+    let probe_lock = lock_directory(common)?
+    std.sys.Fs.close_quiet(move probe_lock)
     lock
 }
 

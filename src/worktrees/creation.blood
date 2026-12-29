@@ -190,7 +190,14 @@ fn provision(t: Tree, req: Request, preview: bool = false) -> Provision needs { 
     let reservation = lock_directory(parent)?
     defer std.sys.Fs.close_quiet(move reservation)
     if std.sys.Fs.exists(plan.path) ?? true { fail already_exists(plan.path) }
-    let result = try git(t.repo, args)
+    // Hold a lock in the subprocess through Git and any checkout hooks.
+    // A retry checks this same directory even if the parent process died.
+    let common = git_path(t.repo, "--git-common-dir")?
+    let cmd = std.sys.command("flock")
+    std.sys.in_dir(mut cmd, t.repo)
+    for arg in ["--nonblock", "--", "$common/", "git", "--no-optional-locks"] { std.sys.arg(mut cmd, arg) }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let result = try std.sys.Process.run_status(cmd)
     verify_provision(t.repo, mut plan)?
     if !(result is .Ok(out) && ok(out)) { plan.setup = .CheckoutFailed }
     if plan.setup is .NotRun { setup_provision(t.repo, mut plan)? }
