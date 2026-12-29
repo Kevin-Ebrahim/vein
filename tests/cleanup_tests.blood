@@ -1,0 +1,50 @@
+namespace vein
+
+test "the cleanup view focuses linked checkouts and keeps individual confirmation" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("project")?
+        init_repo(repo)?
+        let a = temp.join("a")?
+        let b = temp.join("b")?
+        let p = checkout(repo)?
+        assert create_tree(p, "topic/a", a).is_empty()
+        assert create_tree(p, "topic/b", b).is_empty()
+        advance(a)?
+        std.sys.write_text(temp.join("b/.env")?, "ignored")?
+        let browser = Browser { root: repo.clone(), query: "project", trees: scan(repo) }
+        filter(mut browser, "")
+        press(mut browser, 'c')
+        assert browser.visible.len() == 2 && browser.selected_path() == a
+        press(mut browser, 'd')
+        assert browser.mode is .Browse
+        for i in 1..3 {
+            let _ = browser.pending.insert(i)
+            let result = review_row(browser.trees[i])
+            let g = browser.generation
+            let _ = apply_update(mut browser, .Reviewed { generation: g, index: i, row: move result })
+        }
+        let app = tui.TestApp.new_mono<Msg>(80, 18)
+        app.draw { mut v => draw(browser, mut v) }
+        assert app.contains("1 candidate") && app.contains("AHEAD") && app.contains("Ignored")
+        press(mut browser, 'j')
+        press(mut browser, 'd')
+        assert browser.mode is .Browse && std.sys.Fs.exists(b)?
+        press(mut browser, 'k')
+        press(mut browser, ' ')
+        assert browser.mode is .Details
+        press(mut browser, terminal.KEY_ESCAPE)
+        press(mut browser, 'd')
+        assert browser.mode is .Confirm
+        press(mut browser, terminal.KEY_ENTER)
+        assert std.sys.Fs.exists(a)?
+        press(mut browser, 'd')
+        press(mut browser, 'y')
+        assert !std.sys.Fs.exists(a)? && browser.selected_path() == b && browser.query == "project"
+        assert ok(git(repo, ["rev-parse", "--verify", "refs/heads/topic/a"])?)
+        press(mut browser, terminal.KEY_ESCAPE)
+        assert browser.visible.len() == 2 && browser.selected_path() == b && browser.query == "project"
+    }
+}

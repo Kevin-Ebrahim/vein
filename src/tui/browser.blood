@@ -5,6 +5,7 @@ enum Mode { Browse, Search, New, Existing, Details, Overlap, Confirm, Help }
 
 enum Msg {
     Checked { generation: u64, index: u64, changes: Option<u64>, behind: bool, incomplete: bool = false },
+    Reviewed { generation: u64, index: u64, row: ReviewRow },
     Read { id: u64, result: ReadResult },
 }
 
@@ -13,6 +14,8 @@ struct Browser {
     home: str = "",
     trees: Vec<Tree>,
     failures: u64 = 0,
+    scan_errors: u64 = 0,
+    review: ReviewView = ReviewView {},
     generation: u64 = 0,
     pending: Set<u64> = Set.new(),
     read_id: u64 = 0,
@@ -49,6 +52,7 @@ fn filter(mut b: Browser, preferred: str) {
     b.cursor = 0
     for i in 0..b.trees.len() {
         let t = b.trees[i]
+        if b.review.active && t.primary() { continue }
         if !b.query.is_empty() {
             let owner = t.owner()
             let tag = if owner.is_empty() { "" } else { "@$owner" }
@@ -72,10 +76,15 @@ fn edit_text(mut s: str, code: u32) -> bool {
 
 fn reload(mut b: Browser, selected: str) needs { std.sys.Process, std.sys.Fs } {
     b.generation += 1
+    b.review = ReviewView { active: b.review.active }
     let result = inventory(b.root, true)
     b.failures = result.failures.len()
     b.trees = move result.trees
     filter(mut b, selected)
+    if b.review.active && b.visible.is_empty() {
+        b.review = ReviewView {}
+        filter(mut b, selected)
+    }
 }
 
 fn add_checkout(mut b: Browser, branch: str, source: BranchSource) needs { std.sys.Process, std.sys.Fs } {
@@ -120,6 +129,14 @@ fn window_start(cursor: u64, count: u64, room: u64) -> u64 {
     if cursor > room / 2 { std.num.min(last_start, cursor - room / 2) } else { 0u64 }
 }
 
+fn preview_removal(mut b: Browser) -> tui.Action needs { std.sys.Process, std.sys.Fs } {
+    b.receipt = plan_removal(b.trees[b.visible[b.cursor]]) catch {
+        err => { b.note = err.message.clone(); return .Redraw },
+    }
+    b.mode = .Confirm
+    .Redraw
+}
+
 fn browse_key(mut b: Browser, code: u32) -> tui.Action needs { std.sys.Process, std.sys.Fs } {
     if code == 'q' { return .Quit }
     if code == '?' {
@@ -144,7 +161,8 @@ fn browse_key(mut b: Browser, code: u32) -> tui.Action needs { std.sys.Process, 
         return .Redraw
     }
     if b.visible.is_empty() { return .Redraw }
-    if code == 'n' { b.branch = ""; b.mode = .New }
+    if code == 'c' { toggle_review(mut b) }
+    else if code == 'n' { b.branch = ""; b.mode = .New }
     else if code == 'b' {
         let .Some(names) = available_branches(b.trees[b.visible[b.cursor]].repo) else {
             b.note = "Cannot list branches"
@@ -160,10 +178,7 @@ fn browse_key(mut b: Browser, code: u32) -> tui.Action needs { std.sys.Process, 
         let t = b.trees[b.visible[b.cursor]]
         if !b.pending.contains(b.visible[b.cursor]) { b.note = removal_block(t) }
         if !b.note.is_empty() { return .Redraw }
-        b.receipt = plan_removal(t) catch {
-            err => { b.note = err.message.clone(); return .Redraw },
-        }
-        b.mode = .Confirm
+        return preview_removal(mut b)
     } else if code == terminal.KEY_ENTER || code == 't' {
         if b.trees[b.visible[b.cursor]].missing { b.note = "Checkout is missing"; return .Redraw }
         b.launch = if code == 't' { "shell" } else { "nvim" }
@@ -211,9 +226,12 @@ fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action needs { std.sys.Proc
             remove_checked(t, b.receipt) catch { err => b.note = err.message.clone() }
             if b.note.is_empty() {
                 b.note = "Removed checkout · kept ${t.branch}"
-                b.query = ""
-                let repo = t.repo.clone()
-                reload(mut b, repo)
+                let preferred = t.repo.clone()
+                if b.review.active {
+                    if b.cursor+1 < b.visible.len() { preferred = b.trees[b.visible[b.cursor+1]].path.clone() }
+                    else if b.cursor > 0 { preferred = b.trees[b.visible[b.cursor-1]].path.clone() }
+                } else { b.query = "" }
+                reload(mut b, preferred)
             }
         }
         return .Redraw
@@ -257,6 +275,7 @@ fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action needs { std.sys.Proc
         }
         return .Redraw
     }
+    if b.review.active { return review_key(mut b, code) }
     browse_key(mut b, code)
 }
 

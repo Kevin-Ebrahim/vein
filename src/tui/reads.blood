@@ -57,7 +57,7 @@ fn apply_read(mut b: Browser, id: u64, move result: ReadResult) -> tui.Action {
     match move result {
         .Details { updated, details } => {
             let index = b.visible[b.cursor]
-            let _ = b.pending.remove(index)
+            if !b.review.active { let _ = b.pending.remove(index) }
             b.trees[index] = move updated
             b.details = move details
         },

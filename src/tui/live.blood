@@ -3,14 +3,22 @@ namespace vein
 struct ScanRequest {
     generation: u64,
     rows: Vec<Tree>,
+    review: Vec<u64> = [],
 }
 
 fn enqueue_scan(mut b: Browser, requests: std.sync.Channel<ScanRequest>) {
     b.pending = Set.new()
-    for i in 0..b.trees.len() {
-        if !b.trees[i].missing { let _ = b.pending.insert(i) }
+    b.scan_errors = 0
+    let request = ScanRequest { generation: b.generation, rows: b.trees.clone() }
+    if b.review.active {
+        request.review = b.visible.clone()
+        for i in b.visible { let _ = b.pending.insert(i) }
+    } else {
+        for i in 0..b.trees.len() {
+            if !b.trees[i].missing { let _ = b.pending.insert(i) }
+        }
     }
-    replace_request(requests, ScanRequest { generation: b.generation, rows: b.trees.clone() })
+    replace_request(requests, move request)
 }
 
 // The UI is the sole producer. Superseding requests cancel and join the
@@ -33,7 +41,16 @@ fn watch_latest<T: std.Portable + std.Shareable>(requests: std.sync.Channel<T>, 
     }
 }
 
-fn refresh_rows(request: ScanRequest, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.tasks.Tasks, std.sys.Process, terminal.TermWakeSys } {
+fn refresh_rows(request: ScanRequest, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+    if !request.review.is_empty() {
+        std.tasks.for_n_unordered(request.review.len(), 4) { i =>
+            let index = request.review[i]
+            let row = review_row(request.rows[index])
+            let _ = inbox.send(.Reviewed { generation: request.generation, index, row: move row })
+            let _ = waker.wake()
+        }
+        return
+    }
     std.tasks.for_n_unordered(request.rows.len(), 4) { i =>
         let t = request.rows[i]
         if t.missing { return }
@@ -59,10 +76,17 @@ fn refresh_rows(request: ScanRequest, inbox: std.sync.Channel<Msg>, waker: termi
 fn apply_update(mut b: Browser, move msg: Msg) -> tui.Action {
     match move msg {
         .Read { id, result } => apply_read(mut b, id, move result),
+        .Reviewed { generation, index, row } => {
+            if generation != b.generation || !b.review.active || !b.pending.remove(index) { return .None }
+            if !row.unavailable.is_empty() { b.scan_errors += 1 }
+            if row.candidate() { b.review.candidates += 1 }
+            b.review.rows.insert(index, move row)
+            .Redraw
+        },
         .Checked { generation, index, changes, behind, incomplete } => {
             // A refresh, mutation or inspection may supersede a pending status check.
             if generation != b.generation || !b.pending.remove(index) { return .None }
-            if incomplete { b.failures += 1 }
+            if incomplete { b.scan_errors += 1 }
             b.trees[index].changes = changes
             b.trees[index].behind = behind
             .Redraw

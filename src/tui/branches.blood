@@ -33,6 +33,7 @@ fn action_picker(selected: bool) -> Picker {
         p.items.push(Choice { code: 'n', key: "n", label: "Create a new branch and worktree" })
         p.items.push(Choice { code: 'b', key: "b", label: "Add an existing branch" })
         p.items.push(Choice { code: 's', key: "s", label: "Measure disk usage" })
+        p.items.push(Choice { code: 'c', key: "c", label: "Review linked checkouts for cleanup" })
         p.items.push(Choice { code: 'd', key: "d", label: "Remove checkout and keep branch" })
         p.items.push(Choice { code: terminal.KEY_LEFT, key: "←", label: "Previous project" })
         p.items.push(Choice { code: terminal.KEY_RIGHT, key: "→", label: "Next project" })

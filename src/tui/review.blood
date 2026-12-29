@@ -1,0 +1,113 @@
+namespace vein
+
+// Reuse the inventory's selection, filter and scan worker. Results are valid
+// only for the generation that requested them and carry no removal authority.
+struct ReviewView {
+    active: bool = false,
+    rows: Map<u64, ReviewRow> = Map.new(),
+    candidates: u64 = 0,
+}
+
+fn toggle_review(mut b: Browser) {
+    let preferred = b.selected_path()
+    if !b.review.active {
+        let target = ""
+        let repo = b.trees[b.visible[b.cursor]].repo.clone()
+        for index in b.visible {
+            let row = b.trees[index]
+            if row.primary() { continue }
+            if target.is_empty() || row.repo == repo { target = row.path.clone() }
+            if row.repo == repo { break }
+        }
+        if target.is_empty() { b.note = "No linked checkouts in this view"; return }
+        if b.trees[b.visible[b.cursor]].primary() { preferred = move target }
+    }
+    b.generation += 1
+    b.review = ReviewView { active: !b.review.active }
+    filter(mut b, preferred)
+}
+
+fn review_key(mut b: Browser, code: u32) -> tui.Action needs { std.sys.Process, std.sys.Fs } {
+    if code == 'c' || code == 'q' || code == terminal.KEY_ESCAPE {
+        toggle_review(mut b)
+    } else if code == 'r' {
+        let path = b.selected_path()
+        reload(mut b, path)
+    } else if !b.visible.is_empty() {
+        if code == 'd' {
+            let .Some(row) = b.review.rows.get_view(b.visible[b.cursor]) else {
+                b.note = "Wait for this checkout to be checked"
+                return .Redraw
+            }
+            if row.removal_blocker is .Some(issue) { b.note = issue.message.clone(); return .Redraw }
+            if !row.candidate() { b.note = "Incomplete review · r to retry"; return .Redraw }
+            return preview_removal(mut b)
+        }
+        if code == terminal.KEY_ENTER || code == ' ' { start_read(mut b, .Details) }
+        else if code == terminal.KEY_RIGHT || code == terminal.KEY_LEFT { jump_repo(mut b, code == terminal.KEY_RIGHT) }
+        else { navigate(mut b.cursor, b.visible.len(), code) }
+    }
+    .Redraw
+}
+
+fn review_title(b: Browser, compact: bool) -> str {
+    if compact { return "Cleanup" }
+    let n = b.review.candidates
+    let noun = if n == 1 { "candidate" } else { "candidates" }
+    let total = b.visible.len()
+    let blocked = if total >= n { total - n } else { 0u64 }
+    let suffix = if !b.pending.is_empty() { " · ${b.pending.len()} checking" }
+        else if blocked > 0 { " · $blocked blocked" } else { "" }
+    "Cleanup · $n $noun$suffix"
+}
+
+fn review_reason(row: ReviewRow, narrow: bool) -> str {
+    let .Some(issue) = row.removal_blocker else { return if narrow { "Candidate" } else { "No blockers found" } }
+    match issue.code {
+        "claimed" => "@${row.checkout.owner}",
+        "dirty" => if row.checkout.changes is .Some(n) { "$n changed" } else { "Changes" },
+        "locked" => "Git lock",
+        "in_use" => "In use",
+        "ignored" => if narrow { "Ignored" } else { "Ignored files" },
+        "operation" => "Git operation",
+        "unknown" | "not_checkout" => "Unavailable",
+        "changed_checkout" => "Stale · refresh",
+        "mounted" => "Mount point",
+        "missing" => "Missing",
+        "detached" => "Detached",
+        _ => issue.message.clone(),
+    }
+}
+
+fn draw_review_cells(b: Browser, index: u64, width: u16, narrow: bool, p: Ink, mut v: tui.View<Msg>) {
+    let reason = "checking…"
+    let ahead = ""
+    let color = p.muted
+    if b.review.rows.get_view(index) is .Some(row) {
+        reason = review_reason(row, narrow)
+        if row.primary is .Some(base) && base.distance is .Some(delta) {
+            if !narrow || delta.ahead > 0 { ahead = "${delta.ahead}" }
+        } else if !narrow { ahead = "?" }
+        if !row.candidate() { color = p.warning }
+    }
+    if !narrow {
+        v.text("$ahead  ", .{ width: .Fixed(8), align: .End, foreground: p.muted })
+    } else if !ahead.is_empty() { reason = "+$ahead $reason" }
+    v.text_untrusted(" $reason", .{ width: .Fixed(width), foreground: color, cut: .Middle })
+}
+
+fn draw_review_footer(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
+    if !compact {
+        v.text_untrusted(" ${short_path(b.home, b.selected_path())}", .{ width: .Fill, foreground: p.muted, cut: .Middle })
+    }
+    let note = if compact { "Check open editors first · branches stay" } else { "Check open editors and workspaces first · branches stay in Git" }
+    if !b.note.is_empty() { note = b.note.clone() }
+    v.text_untrusted(" $note", .{ width: .Fill, foreground: if b.note.is_empty() { p.muted } else { p.warning }, cut: .Middle })
+    v.row(.{ width: .Fill, height: .Fixed(1), clip: true }) { mut v =>
+        hint(mut v, p, "Esc", "back")
+        if v.width() >= 62 { hint(mut v, p, "↑↓", "move") }
+        if v.width() >= 49 { hint(mut v, p, "Space", "details") }
+        hint(mut v, p, "d", "preview")
+        hint(mut v, p, "r", "refresh")
+    }
+}

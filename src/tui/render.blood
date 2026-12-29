@@ -84,7 +84,7 @@ fn draw_list(b: Browser, p: Ink, compact: bool, room: u64, mut v: tui.View<Msg>)
     let start = window_start(b.cursor, count, room)
     let end = std.num.min(count, start + room)
     let repo_width = if width < 36 { 0u16 } else { std.num.min(22u16, width / 4) }
-    let wide = width >= 100
+    let wide = width >= 100 && !b.review.active
     let narrow = width < 68
     let status_width: u16 = if width < 36 { 10 } else if narrow { 14 } else if wide { 22 } else { 23 }
     if !compact {
@@ -92,7 +92,8 @@ fn draw_list(b: Browser, p: Ink, compact: bool, room: u64, mut v: tui.View<Msg>)
             v.spacer(.Fixed(3), .Fixed(1))
             if repo_width > 0 { v.text("REPOSITORY", .{ width: .Fixed(repo_width), foreground: p.muted }) }
             v.text("BRANCH", .{ width: .Fill, foreground: p.muted })
-            v.text(" STATUS", .{ width: .Fixed(status_width), foreground: p.muted })
+            if b.review.active && !narrow { v.text(" AHEAD  ", .{ width: .Fixed(8), foreground: p.muted }) }
+            v.text(if b.review.active { " REMOVAL" } else { " STATUS" }, .{ width: .Fixed(status_width), foreground: p.muted })
             if wide {
                 v.text(" OWNER", .{ width: .Fixed(16), foreground: p.muted })
                 v.text("     HEAD ", .{ foreground: p.muted })
@@ -127,7 +128,11 @@ fn draw_list(b: Browser, p: Ink, compact: bool, room: u64, mut v: tui.View<Msg>)
                     }
                 }
                 v.text_untrusted(t.label(), .{ width: .Fill, cut: .Middle, foreground: fg, bold: selected })
-                v.text_untrusted(" $status", .{ width: .Fixed(status_width), foreground: if warn { p.warning } else { p.muted }, cut: .Middle })
+                if b.review.active {
+                    draw_review_cells(b, b.visible[i], status_width, narrow, p, mut v)
+                } else {
+                    v.text_untrusted(" $status", .{ width: .Fixed(status_width), foreground: if warn { p.warning } else { p.muted }, cut: .Middle })
+                }
                 if wide {
                     v.text_untrusted(if owner.is_empty() { "" } else { " @$owner" }, .{ width: .Fixed(16), cut: .Middle, foreground: p.owner })
                     v.text_untrusted(" ${short_head(t)} ", .{ width: .Fixed(10), foreground: p.muted, align: .End })
@@ -177,10 +182,11 @@ fn draw_footer(b: Browser, p: Ink, mut v: tui.View<Msg>) {
         if !b.visible.is_empty() {
             if width >= 59 { hint(mut v, p, "Space", "details") }
             if width >= 70 { hint(mut v, p, "o", "overlap") }
-            if width >= 85 { hint(mut v, p, "t", "shell") }
+            if width >= 85 { hint(mut v, p, "c", "cleanup") }
             if width >= 95 { hint(mut v, p, "n", "new") }
             if width >= 107 { hint(mut v, p, "b", "branch") }
-            if width >= 117 { hint(mut v, p, "d", "remove") }
+            if width >= 117 { hint(mut v, p, "t", "shell") }
+            if width >= 128 { hint(mut v, p, "d", "remove") }
         }
         hint(mut v, p, "?", "actions")
         if width >= 44 { hint(mut v, p, "q", "quit") }
@@ -200,13 +206,14 @@ fn draw(b: Browser, mut v: tui.View<Msg>) {
     if b.mode is .Details { draw_details(b, p, compact, mut v); return }
     let prompt = b.mode is .Confirm || b.mode is .New
     let overhead = if compact { 3u64 } else { 8u64 }
-    let room = room_for(height, overhead + if prompt { 1 } else { 0 })
-    let title = if b.query.is_empty() { short_path(b.home, b.root) } else { "/ ${b.query}" }
+    let room = room_for(height, overhead + if prompt && (compact || !b.review.active) { 1 } else { 0 })
+    let title = if b.review.active { review_title(b, compact) } else if b.query.is_empty() { short_path(b.home, b.root) } else { "/ ${b.query}" }
     v.col(page_box(compact)) { mut v =>
-        heading(mut v, p, title, b.visible.len(), b.cursor, b.failures)
-        if !compact { v.spacer(.Fill, .Fixed(1)) }
+        heading(mut v, p, title, b.visible.len(), b.cursor, b.failures + b.scan_errors)
+        if !compact && !b.review.active { v.spacer(.Fill, .Fixed(1)) }
         draw_list(b, p, compact, room, mut v)
         if !compact { v.divider(.{ foreground: p.rule }) }
-        draw_footer(b, p, mut v)
+        if b.review.active && !prompt { draw_review_footer(b, p, compact, mut v) }
+        else { draw_footer(b, p, mut v) }
     }
 }
