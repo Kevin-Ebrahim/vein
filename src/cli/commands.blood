@@ -50,7 +50,10 @@ fn overlap_command(o: Options, paths: Vec<str>) -> Reply needs { std.sys.Process
         for hit in report.hits {
             let peer = if hit.peer_branch.is_empty() { hit.peer_path.clone() } else { hit.peer_branch.clone() }
             let owner = if hit.peer_owner.is_empty() { "" } else { " @${hit.peer_owner}" }
-            let kind = if hit.kind == "file_directory" { "  file/directory" } else { "" }
+            let kind = if hit.kind == "file_directory" { "  file/directory" }
+                else if hit.ours.reserved { "  reserved here · ${display(hit.local_path)}" }
+                else if hit.theirs.reserved && hit.label() != hit.path { " · ${display(hit.path)}" }
+                else { "" }
             text.push("  ${display(hit.label())}  ${display(peer)}$owner  ${touch_label(hit.theirs)}$kind\n")
         }
         for skip in report.skipped { text.push("  skipped  ${display(skip.path)}  ${skip.reason}\n") }

@@ -82,10 +82,11 @@ fn draw_shared(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
             }
         }
         if !compact { v.divider(.{ foreground: p.rule }) }
-        let context = "Checked local edits and committed changes"
+        let context = "Checked edits, commits and reservations"
         if cursor < report.hits.len() {
             let hit = report.hits[cursor]
-            context = if hit.kind == "file_directory" { "File/directory · ${hit.label()}" }
+            let description = hit.context()
+            context = if !description.is_empty() { description }
                 else if show_sources { short_path(b.home, hit.peer_path) } else {
                 "Here ${touch_label(hit.ours)} · there ${touch_label(hit.theirs)}"
             }

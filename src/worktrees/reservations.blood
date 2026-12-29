@@ -16,6 +16,10 @@ fn covers_path(root: str, path: str) -> bool {
     root == "." || root == path || path.starts_with("$root/")
 }
 
+fn scopes_intersect(first: str, second: str) -> bool {
+    covers_path(first, second) || covers_path(second, first)
+}
+
 fn invalid_reservation() -> Problem {
     Problem { code: "invalid_reservation", message: "Invalid path reservation",
         hint: "Reserve up to 32 literal repository-relative files or directories. Exclude .git, .. and the repository root." }
@@ -72,7 +76,7 @@ fn check_reservations(c: Claim, trees: Vec<Tree>) fails { Problem } {
         let peer = t.claim()
         for path in peer.reserved {
             for request in c.reserved {
-                if !covers_path(path, request) && !covers_path(request, path) { continue }
+                if !scopes_intersect(path, request) { continue }
                 fail Problem { code: "reserved", message: "@${peer.owner} reserved $path", path: t.path.clone(),
                     conflict: .Some(Conflict { owner: peer.owner.clone(), reserved: path.clone(), requested: request.clone() }),
                     hint: "Inspect that checkout and coordinate with its owner or choose a different path." }

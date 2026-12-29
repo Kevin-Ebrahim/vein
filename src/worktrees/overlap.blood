@@ -5,6 +5,7 @@ namespace vein
 struct Touch {
     committed: bool = false,
     working: bool = false,
+    reserved: bool = false,
 }
 
 @derive(std.Json)
@@ -153,19 +154,64 @@ fn file_collisions(mut pairs: Map<str, Vec<str>>, children: Map<str, Touch>, par
     .Some(())
 }
 
+fn OverlapReport.record(mut report: OverlapReport, peer: Tree, kind: str,
+    local: str, path: str, ours: Touch, theirs: Touch) {
+    report.hits.push(OverlapHit {
+        kind: kind.clone(), local_path: local.clone(), path: path.clone(),
+        peer_path: peer.path.clone(), peer_branch: peer.branch.clone(), peer_owner: peer.owner(),
+        ours, theirs,
+    })
+}
+
+// A query about tomorrow's edits can still see reservations on an unavailable
+// disk. Report the declared scope once even if several requested files match.
+fn planned_paths(mut report: OverlapReport, peer: Tree, paths: Vec<str>) {
+    let claim = peer.claim()
+    for scope in claim.reserved {
+        for path in paths {
+            let request = std.path.normalize(path)
+            if scopes_intersect(scope, request) {
+                report.record(peer, "reservation", request, scope, Touch {}, Touch { reserved: true })
+                break
+            }
+        }
+    }
+}
+
+// Prefer the observed file when both sides edited it. Otherwise a reserved
+// directory may explain who else is about to touch this particular file.
+fn reserved_edits(mut report: OverlapReport, peer: Tree, claim: Claim, edits: Map<str, Touch>,
+    opposite: Map<str, Touch>, ours: bool) {
+    if claim.reserved.is_empty() { return }
+    let paths = edits.keys()
+    paths.sort()
+    for path in paths {
+        if opposite.contains(path) { continue }
+        let .Some(touch) = edits.lookup(path) else { continue }
+        for scope in claim.reserved {
+            if !scopes_intersect(scope, path) { continue }
+            let intent = Touch { reserved: true }
+            if ours { report.record(peer, "reservation", scope, path, intent, touch) }
+            else { report.record(peer, "reservation", path, scope, touch, intent) }
+        }
+    }
+}
+
 fn compare_peer(mut report: OverlapReport, selected: Tree, working: Set<str>, peer: Tree, paths: Vec<str>,
     local: OverlapScope) needs { std.sys.Process, std.sys.Fs } {
+    if !paths.is_empty() { planned_paths(mut report, peer, paths) }
     if peer.missing { report.skip(peer.path, "missing"); return }
     let .Some(scope) = overlap_scope(peer.path, paths) else { report.skip(peer.path, "path_unavailable"); return }
     let .Some(other_work) = working_paths(peer, scope.paths) else { report.skip(peer.path, "status_unavailable"); return }
     let .Some(other_commits) = committed_paths(peer, selected, scope.paths) else { report.skip(peer.path, "history_unavailable"); return }
     let theirs = touches(scope, other_work, other_commits)
-    if theirs.is_empty() { report.checked += 1; return }
+    let remote = peer.claim()
+    if theirs.is_empty() && (!paths.is_empty() || remote.reserved.is_empty()) { report.checked += 1; return }
     let touched = theirs.keys()
     touched.sort()
     // Limit our diff to the peer's paths for small sets, including ancestors
     // which may be files on this side of the comparison.
-    let focused = paths.is_empty() && selected.head != peer.head && touched.len() <= 64
+    let focused = paths.is_empty() && selected.head != peer.head && touched.len() <= 64 && remote.reserved.is_empty()
     let .Some(focus) = overlap_scope(selected.path, if focused { touched } else { [] }) else {
         report.skip(peer.path, "path_unavailable")
         return
@@ -182,6 +228,10 @@ fn compare_peer(mut report: OverlapReport, selected: Tree, working: Set<str>, pe
         return
     }
     report.checked += 1
+    if paths.is_empty() {
+        reserved_edits(mut report, peer, selected.claim(), theirs, ours, true)
+        reserved_edits(mut report, peer, remote, ours, theirs, false)
+    }
     for path in touched {
         let .Some(their_touch) = theirs.lookup(path) else { continue }
         let matches = pairs.take_or_default(path)
@@ -191,12 +241,8 @@ fn compare_peer(mut report: OverlapReport, selected: Tree, working: Set<str>, pe
         }
         matches.sort()
         for name in matches {
-            report.hits.push(OverlapHit {
-                kind: if name == path { "same_path" } else { "file_directory" },
-                local_path: name.clone(), path: path.clone(),
-                peer_path: peer.path.clone(), peer_branch: peer.branch.clone(), peer_owner: peer.owner(),
-                ours: ours.lookup(name) ?? Touch {}, theirs: their_touch,
-            })
+            let kind = if name == path { "same_path" } else { "file_directory" }
+            report.record(peer, kind, name, path, ours.lookup(name) ?? Touch {}, their_touch)
         }
     }
 }
@@ -224,7 +270,7 @@ fn overlap(selected: Tree, paths: Vec<str>) -> OverlapReport needs { std.sys.Pro
     let found = false
     for row in trees {
         if row.path == selected.path && row.repo == selected.repo && row.branch == selected.branch &&
-            row.head == selected.head && !row.missing { found = true }
+            row.head == selected.head && row.lock == selected.lock && !row.missing { found = true }
     }
     if !found { report.skip(selected.path, "checkout_changed"); return report }
     if trees.len() == 1 { return report }
@@ -241,11 +287,20 @@ fn overlap(selected: Tree, paths: Vec<str>) -> OverlapReport needs { std.sys.Pro
 }
 
 fn OverlapHit.label(hit: OverlapHit) -> str {
+    if hit.kind == "reservation" && hit.theirs.reserved && (hit.ours.working || hit.ours.committed) { return hit.local_path.clone() }
     if hit.kind == "file_directory" { return "${hit.local_path} ↔ ${hit.path}" }
     hit.path.clone()
 }
 
+fn OverlapHit.context(hit: OverlapHit) -> str {
+    if hit.kind == "file_directory" { return "File/directory · ${hit.label()}" }
+    if hit.ours.reserved { return "Reserved here · ${hit.local_path}" }
+    if hit.theirs.reserved { return "@${hit.peer_owner} reserved ${hit.path}" }
+    ""
+}
+
 fn touch_label(t: Touch) -> str {
+    if t.reserved { return "reserved" }
     if !t.committed && !t.working { return "planned" }
     if t.working && t.committed { return "both" }
     if t.working { "local" } else { "committed" }

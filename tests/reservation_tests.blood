@@ -59,3 +59,41 @@ test "reservations round trip literal names and protect unfamiliar Git locks" {
         assert (try validate_args(o, args[0], ["x"])) is .Err(e) && e.code == "usage"
     }
 }
+
+test "overlap pairs intentions with another agent's query, edits and commit" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-overlap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("primary")?
+        let path = temp.join("peer")?
+        init_repo(repo)?
+        let a = checkout(repo)?
+        let req = Request { branch: "card", path: path.clone(), owner: "editor-1", reserve: ["src"] }
+        let _ = provision(a, req)?
+        let b = checkout(path)?
+        assert overlap(a, []).hits.is_empty()
+        assert overlap(a, ["src-other"]).hits.is_empty()
+        let plan = overlap(a, ["src/card", "./src/buttons", "styles"])
+        assert plan.checked == 1 && plan.hits.len() == 1
+        assert plan.hits[0].kind == "reservation" && plan.hits[0].path == "src"
+        assert plan.hits[0].peer_owner == "editor-1"
+        assert !plan.hits[0].theirs.working && !plan.hits[0].theirs.committed
+        std.sys.Fs.create_dir(std.path.join(repo, "src"))?
+        std.sys.write_text(std.path.join(repo, "src/card"), "pending")?
+        let clash = overlap(a, [])
+        assert clash.hits.len() == 1 && clash.hits[0].kind == "reservation"
+        assert clash.hits[0].ours.working && clash.hits[0].local_path == "src/card"
+        assert clash.hits[0].path == "src" && !clash.hits[0].theirs.working
+        assert ok(git(repo, ["add", "src/card"])?)
+        advance(repo)?
+        let reverse = overlap(b, [])
+        assert reverse.hits.len() == 1 && reverse.hits[0].theirs.committed
+        assert reverse.hits[0].local_path == "src" && reverse.hits[0].path == "src/card"
+        std.sys.Fs.create_dir(std.path.join(path, "src"))?
+        std.sys.write_text(std.path.join(path, "src/card"), "different")?
+        let both = overlap(b, [])
+        assert both.hits.len() == 1 && both.hits[0].kind == "same_path"
+        assert both.hits[0].ours.working && both.hits[0].theirs.committed
+    }
+}
