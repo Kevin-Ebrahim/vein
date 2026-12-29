@@ -228,10 +228,6 @@ fn inventory(root: str, fast: bool = false) -> Scan needs { std.sys.Process, std
     result
 }
 
-fn scan(root: str) -> Vec<Tree> needs { std.sys.Process, std.sys.Fs } {
-    inventory(root).trees
-}
-
 // These override the checkout chosen by the child's working directory.
 fn redirected_git() -> bool needs { std.sys.Env } {
     for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] {

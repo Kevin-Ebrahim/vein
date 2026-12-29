@@ -142,3 +142,8 @@ fn overlap(selected: Tree, paths: Vec<str>) -> OverlapReport needs { std.sys.Pro
     }
     report
 }
+
+fn touch_label(t: Touch) -> str {
+    if t.working && t.committed { return "both" }
+    if t.working { "local" } else { "committed" }
+}

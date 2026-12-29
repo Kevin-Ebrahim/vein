@@ -17,3 +17,7 @@ fn advance(repo: str) needs { std.sys.Process } fails { std.sys.IoError } {
 fn press(mut b: Browser, code: u32) needs { std.sys.Process, std.sys.Fs } {
     let _ = handle(mut b, .Key { code: code, kind: terminal.KEY_PRESS, mods: 0 })
 }
+
+fn scan(root: str) -> Vec<Tree> needs { std.sys.Process, std.sys.Fs } {
+    inventory(root).trees
+}

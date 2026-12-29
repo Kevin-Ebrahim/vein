@@ -22,31 +22,41 @@ fn launch(dir: str, app: str) -> u8 needs { std.sys.Env, std.sys.Process } fails
 
 fn run() -> u8 needs { std.tasks.Tasks, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
-    let home = std.sys.Env.var("HOME") ?? "."
-    let list = (args.get_cloned(0) ?? "") == "list"
-    let index = if list { 1u64 } else { 0u64 }
-    let root = args.get_cloned(index) ?? std.path.join(home, "Dev")
-    if root == "--help" || root == "-h" || args.len() > index + 1 {
-        std.sys.Stdio.write_out("Usage: vein [list] [ROOT]\nBrowse Git worktrees under ROOT (default ~/Dev). Use list for plain output.\n")?
-        return if args.len() > index + 1 { 2 } else { 0 }
+    let json = flag_requested(args, "--json")
+    let o = cli.parse_bytes<Options>(std.os.args_bytes()) catch {
+        u => {
+            if u.kind is .Help { return write_reply(manual(json, help_topic(args)))? }
+            if u.kind is .Version { return write_reply(response("version", json, "0.1.0", "vein 0.1.0\n"))? }
+            return write_reply(rejected("vein", json, usage(u.message.lines().get_cloned(0) ?? "Invalid argument")))?
+        },
     }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let first = o.words.get_cloned(0) ?? ""
+    if first == "help" {
+        if o.words.len() > 2 { return write_reply(rejected("help", json, usage("Expected one help topic")))? }
+        return write_reply(manual(json, o.words.get_cloned(1) ?? ""))?
+    }
+    if redirected_git() {
+        return write_reply(rejected("vein", json, Problem { code: "git_override",
+            message: "Unset Git directory, worktree or index overrides before using Vein" }))?
+    }
+    let known = command_guide().any { item => item.name == first }
+    let implicit = o.words.is_empty() || (!known && o.words.len() == 1 && (std.sys.Fs.exists(o.target(first)) ?? false))
+    let plain = o.json || o.fast || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1)
+    let op = if implicit { if plain { "list" } else { "browse" } } else { first.clone() }
+    let operands = if implicit { o.words.clone() } else { o.words.slice(1, o.words.len()) }
+    if !implicit && !known { return write_reply(rejected("vein", json, usage("Unknown command or missing directory")))? }
+    if op != "browse" {
+        let answer = command(o, op, operands, home) catch { err => rejected(op, o.json, err) }
+        return write_reply(answer)?
+    }
+    validate_args(o, op, operands) catch { err => return write_reply(rejected(op, json, err))? }
+    let root = o.root(home, operands)
     if !(std.sys.Fs.exists(root) ?? false) {
         std.sys.Stdio.eprintln("No such directory: ${display(root)}")
         return 1
     }
-    if redirected_git() {
-        std.sys.Stdio.eprintln("Unset Git directory, worktree or index overrides before using Vein")
-        return 1
-    }
-    let plain = list || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1)
-    let result = inventory(root, !plain)
-    if plain {
-        for t in result.trees {
-            std.sys.Stdio.write_out(display("${t.name()}  ${t.label()}  ${t.summary()}  ${t.path}"))?
-            std.sys.Stdio.write_out("\n")?
-        }
-        return 0
-    }
+    let result = inventory(root, true)
     let b = Browser { root: move root, home: move home, failures: result.failures.len(), trees: move result.trees }
     filter(mut b, "")
     if browse(mut b) != 0 { return 1 }

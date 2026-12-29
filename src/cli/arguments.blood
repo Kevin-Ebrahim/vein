@@ -1,0 +1,60 @@
+namespace vein
+
+@derive(cli.Command)
+@cli.Command(name: "vein", version: "0.1.0")
+struct Options {
+    @cli.Command(short: "C", long: "repo")
+    repo: Option<str>,
+    @cli.Command(long: "from")
+    base: Option<str>,
+    owner: Option<str>,
+    confirm: Option<str>,
+    dry_run: bool,
+    fast: bool,
+    json: bool,
+    @cli.Command(positional: true)
+    words: Vec<str>,
+}
+
+@derive(std.Json)
+struct Envelope<T> {
+    version: u64 = 1,
+    ok: bool,
+    command: str,
+    data: T,
+    error: Option<Problem> = .None,
+}
+
+fn flag_requested(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == "--" { break }
+        if a == flag { return true }
+    }
+    false
+}
+
+fn Options.directory(o: Options) -> str {
+    o.repo.clone() ?? "."
+}
+
+fn Options.target(o: Options, arg: str) -> str {
+    if arg.starts_with("/") || o.repo.is_none() { return arg.clone() }
+    std.path.join(o.directory(), arg)
+}
+
+fn validate_args(o: Options, op: str, operands: Vec<str>) fails { Problem } {
+    let claim = op == "claim" || op == "release"
+    let invalid = (o.fast && op != "list") || (o.owner.is_some() != claim) ||
+        (o.dry_run && op != "remove") || (o.confirm.is_some() && (op != "remove" || o.dry_run)) ||
+        o.base.is_some()
+    if invalid { fail usage("Check the required and supported options for vein $op") }
+    if op == "list" || op == "browse" {
+        if operands.len() > 1 { fail usage("Expected at most one root directory") }
+    } else if op != "overlap" && operands.len() != 1 { fail usage("Expected one argument for vein $op") }
+    if o.repo == .Some("") || o.confirm == .Some("") || operands.contains("") { fail usage("Empty arguments are not allowed") }
+}
+
+fn Options.root(o: Options, home: str, operands: Vec<str>) -> str {
+    if !operands.is_empty() { return o.target(operands[0]) }
+    o.repo.clone() ?? std.path.join(home, "Dev")
+}

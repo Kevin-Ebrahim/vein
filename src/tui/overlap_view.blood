@@ -28,11 +28,6 @@ fn jump_to_peer(mut b: Browser) {
     b.note = "Peer changed · press r to refresh the list"
 }
 
-fn touch_label(t: Touch) -> str {
-    if t.working && t.committed { return "both" }
-    if t.working { "local" } else { "committed" }
-}
-
 fn draw_shared(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
     let t = b.trees[b.visible[b.cursor]]
     let report = b.shared.report

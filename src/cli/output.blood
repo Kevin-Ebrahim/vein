@@ -1,0 +1,65 @@
+namespace vein
+
+struct Reply {
+    out: str = "",
+    err: str = "",
+    code: u8 = 0,
+}
+
+fn write_reply(r: Reply) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !r.out.is_empty() { std.sys.Stdio.write_out(r.out)? }
+    if !r.err.is_empty() { std.sys.Stdio.eprintln(r.err) }
+    r.code
+}
+
+fn response<T: std.Json>(op: str, json: bool, move data: T, text: str, error: Option<Problem> = .None) -> Reply {
+    let code = 0u8
+    let err = ""
+    if error is .Some(e) {
+        code = match e.code {
+            "usage" => 2,
+            "partial" => 3,
+            "busy" => 4,
+            _ => 1,
+        }
+        if !json {
+            err = "vein: ${display(e.message)}"
+            if !e.path.is_empty() { err.push(" · ${display(e.path)}") }
+            if !e.hint.is_empty() { err.push("\n  ${display(e.hint)}") }
+        }
+    }
+    if !json { return Reply { out: text.clone(), err: move err, code } }
+    let envelope = Envelope<T> {
+        command: op.clone(), ok: code == 0, data: move data, error: error.clone(),
+    }
+    Reply { out: "${std.json.encode(envelope)}\n", code }
+}
+
+fn rejected(op: str, json: bool, err: Problem) -> Reply {
+    let empty: Option<str> = .None
+    response(op, json, move empty, "", .Some(err.clone()))
+}
+
+@derive(std.Json)
+struct CheckoutInfo {
+    repo: str,
+    path: str,
+    branch: str,
+    head: str,
+    primary: bool,
+    detached: bool,
+    locked: bool,
+    owner: str,
+    missing: bool,
+    changes: Option<u64>,
+    behind: Option<bool>,
+}
+
+fn info(t: Tree, compared: bool = false) -> CheckoutInfo {
+    CheckoutInfo {
+        repo: t.repo.clone(), path: t.path.clone(), branch: t.branch.clone(), head: t.head.clone(),
+        primary: t.primary(), detached: t.branch.is_empty(), locked: t.locked(), owner: t.owner(),
+        missing: t.missing, changes: t.changes,
+        behind: if compared && !t.primary() && !t.branch.is_empty() && !t.missing { .Some(t.behind) } else { .None },
+    }
+}

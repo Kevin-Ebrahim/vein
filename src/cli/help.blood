@@ -1,0 +1,63 @@
+namespace vein
+
+@derive(std.Json)
+struct Guide {
+    name: str,
+    usage: str,
+    summary: str,
+    example: str,
+    writes: bool = false,
+}
+
+fn command_guide() -> Vec<Guide> {
+    [
+        Guide { name: "list", usage: "list [ROOT] [--fast]", summary: "List checkouts under ROOT or ~/Dev. --fast skips status and ancestry.", example: "vein list . --json" },
+        Guide { name: "path", usage: "path BRANCH", summary: "Print the registered path of a local branch.", example: "vein path feat/search" },
+        Guide { name: "overlap", usage: "overlap [PATH...]", summary: "Find shared edits, or check planned repository-relative paths before editing.", example: "vein overlap src/ tests/ --json" },
+        Guide { name: "claim", usage: "claim PATH --owner ID", summary: "Mark a linked checkout with a cooperative Git lock. Use a public task label.", example: "vein claim ../work --owner job-7 --json", writes: true },
+        Guide { name: "release", usage: "release PATH --owner ID", summary: "Release only the matching Vein claim. Keep the checkout.", example: "vein release ../work --owner job-7 --json", writes: true },
+        Guide { name: "remove", usage: "remove PATH [--confirm ID]", summary: "Preview removal. Repeat with data.confirm to remove that checkout and keep the branch.", example: "vein remove ../work --json", writes: true },
+    ]
+}
+
+@derive(std.Json)
+struct Manual {
+    commands: Vec<Guide>,
+    options: Vec<str>,
+    exits: Vec<str>,
+}
+
+fn usage(message: str) -> Problem {
+    Problem { code: "usage", message: message.clone(), hint: "Run vein --help or vein help --json." }
+}
+
+fn manual(json: bool, topic: str = "") -> Reply {
+    let guides = command_guide()
+    let help = Manual {
+        commands: [],
+        options: ["-C, --repo DIR   Work from this checkout instead of the current directory.",
+                  "--json           Return one versioned JSON object on stdout, including errors."],
+        exits: ["0 success", "1 refused or failed", "2 usage", "3 partial result", "4 busy, retry"],
+    }
+    let text = "vein  ·  Git worktrees\n\n  vein [ROOT]              Browse ~/Dev or ROOT. Press ? for actions.\n"
+    for item in move guides {
+        if !topic.is_empty() && topic != item.name { continue }
+        text.push("\n  vein ${item.usage}\n      ${item.summary}\n")
+        if !topic.is_empty() { text.push("      ${item.example}\n") }
+        help.commands.push(move item)
+    }
+    if help.commands.is_empty() { return rejected("help", json, usage("Unknown help topic")) }
+    text.push("\n")
+    for opt in help.options { text.push("  $opt\n") }
+    text.push("\n  vein help COMMAND for examples · ${std.text.join(help.exits, " · ")}\n")
+    response("help", json, move help, text)
+}
+
+fn help_topic(args: Vec<str>) -> str {
+    for a in args {
+        for item in command_guide() {
+            if a == item.name { return a.clone() }
+        }
+    }
+    ""
+}

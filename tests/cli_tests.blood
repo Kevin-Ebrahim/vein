@@ -1,0 +1,50 @@
+namespace vein
+
+test "CLI accepts scoped options before or after the command and keeps literal operands" {
+    let o = cli.parse<Options>(["--json", "-C", "my repo", "ensure", "feat/project", "--owner", "worker", "--from", "main", "--dry-run"])?
+    assert o.json && o.dry_run && !o.fast && o.repo == .Some("my repo")
+    assert o.owner == .Some("worker") && o.base == .Some("main")
+    assert o.words == ["ensure", "feat/project"]
+    let paths = cli.parse<Options>(["overlap", "--json", "--", "-weird", "--fast"])?
+    assert !paths.fast && paths.words == ["overlap", "-weird", "--fast"]
+}
+
+test "a structured response uses a stable version and escaped string data" {
+    let json = std.json.encode(Envelope<str> { ok: true, command: "path", data: "/my\nfolder" })
+    assert json.contains("\\n") && json.contains("\"version\":1")
+}
+
+test "invalid action flags and empty confirmation fail before any Git operation" {
+    let cases: Vec<Vec<str>> = [
+        ["remove", "--confirm", "", "work"],
+        ["remove", "--owner", "worker", "work"],
+        ["release", "--fast", "--json", "work"],
+        ["claim", "--json", "--dry-run", "work"],
+    ]
+    for args in cases {
+        let o = cli.parse<Options>(args)?
+        assert (try validate_args(o, o.words[0], ["work"])) is .Err(e) && e.code == "usage"
+    }
+}
+
+test "machine output distinguishes unchecked state from clean and reports failed scans" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-list")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        init_repo(repo)?
+        let options = cli.parse<Options>(["list", "--json", "--fast"])?
+        let fast = list_command(options, temp.path())?
+        let page = std.json.decode<Envelope<Listing>>(fast.out)?
+        assert page.ok && page.data.worktrees.len() == 1 && page.data.worktrees[0].changes.is_none()
+        options.fast = false
+        let bad = temp.join("broken")?
+        std.sys.Fs.create_dir(bad)?
+        std.sys.write_text(std.path.join(bad, ".git"), "gitdir: missing\n")?
+        let incomplete = list_command(options, temp.path())?
+        let partial = std.json.decode<Envelope<Listing>>(incomplete.out)?
+        assert incomplete.code == 3 && !partial.ok && partial.error is .Some(e) && e.code == "partial"
+        assert partial.data.failures.contains(bad) && partial.data.worktrees[0].changes == .Some(0)
+    }
+}
