@@ -1,0 +1,86 @@
+namespace vein
+
+@derive(Copy)
+enum ReadKind { Details, Overlap, Size }
+
+struct ReadRequest {
+    id: u64,
+    kind: ReadKind,
+    row: Tree,
+}
+
+enum ReadResult {
+    Details { updated: Tree, details: Details },
+    Overlap(OverlapReport),
+    Size(Option<u64>),
+}
+
+fn start_read(mut b: Browser, kind: ReadKind) {
+    b.read_id += 1
+    b.reading = .Some(kind)
+    b.details = Details {}
+    b.shared = OverlapView {}
+    match kind {
+        .Details => b.mode = .Details,
+        .Overlap => b.mode = .Overlap,
+        .Size => b.note = "Measuring disk usage…   Esc cancel",
+    }
+}
+
+fn cancel_read(mut b: Browser) {
+    if b.reading.is_none() { return }
+    b.read_id += 1
+    b.reading = .None
+}
+
+fn read_request(b: Browser) -> Option<ReadRequest> {
+    let .Some(kind) = b.reading else { return .None }
+    .Some(ReadRequest { id: b.read_id, kind, row: b.trees[b.visible[b.cursor]].clone() })
+}
+
+fn run_read(job: ReadRequest) -> Msg needs { std.sys.Process, std.sys.Fs } {
+    let result: ReadResult = match job.kind {
+        .Details => {
+            let updated = job.row.clone()
+            let details = inspect(mut updated)
+            .Details { updated: move updated, details: move details }
+        },
+        .Overlap => .Overlap(overlap(job.row, [])),
+        .Size => .Size(disk_bytes(job.row.path)),
+    }
+    .Read { id: job.id, result: move result }
+}
+
+fn apply_read(mut b: Browser, id: u64, move result: ReadResult) -> tui.Action {
+    if id != b.read_id || b.reading.is_none() { return .None }
+    b.reading = .None
+    match move result {
+        .Details { updated, details } => {
+            let index = b.visible[b.cursor]
+            let _ = b.pending.remove(index)
+            b.trees[index] = move updated
+            b.details = move details
+        },
+        .Overlap(report) => b.shared = OverlapView { report: move report },
+        .Size(bytes) => b.note = "Disk usage  ${format_size(bytes)}",
+    }
+    .Redraw
+}
+
+fn draw_loading(b: Browser, p: Ink, compact: bool, mut v: tui.View<Msg>) {
+    let t = b.trees[b.visible[b.cursor]]
+    v.col(page_box(compact)) { mut v =>
+        v.row(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
+            v.text(" ◆ vein  ", .{ foreground: p.accent, bold: true })
+            v.text_untrusted("${t.name()} / ${t.label()}", .{ width: .Fill, foreground: p.muted, cut: .Middle })
+        }
+        v.text_untrusted(" ${short_path(b.home, t.path)}", .{ width: .Fill, foreground: p.muted, cut: .Middle })
+        v.spacer(.Fill, .Fixed(1))
+        v.text(if b.mode is .Details { " Reading worktree…" } else { " Comparing worktrees…" })
+        v.spacer(.Fill, .Fill)
+        v.row(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
+            hint(mut v, p, "Esc", "back")
+            hint(mut v, p, "r", "retry")
+        }
+    }
+}

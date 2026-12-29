@@ -19,7 +19,7 @@ struct Problem {
 
 // Never treat lossy UTF-8, truncation or a timed out command as a successful read.
 fn probe_text(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
-    let .Ok(out) = try std.sys.run_bytes(probe(dir, args), 0) else { return .None }
+    let out = read_output(probe(dir, args))?
     if out.status != .Code(0) || out.truncated || out.timed_out { return .None }
     let .Ok(text) = try out.stdout.to_str() else { return .None }
     .Some(move text)

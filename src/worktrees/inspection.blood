@@ -37,9 +37,10 @@ fn disk_bytes(path: str) -> Option<u64> needs { std.sys.Process } {
     std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, path)
     std.sys.timeout(mut cmd, 10_000_000_000)
-    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return .None }
-    if !ok(out) || out.stdout.is_empty() { return .None }
-    let size: Option<u64> = try std.num.parse_u64(out.stdout.split("\t")[0])
+    let out = read_output(cmd)?
+    if out.status != .Code(0) || out.stdout.is_empty() { return .None }
+    let .Ok(text) = try out.stdout.to_str() else { return .None }
+    let size: Option<u64> = try std.num.parse_u64(text.split("\t")[0])
     size
 }
 
@@ -74,7 +75,7 @@ priv fn compare_refs(t: Tree, primary: Tree, mut data: Inspection) needs { std.s
     let delta = distance(t, fields[0])
     let gone = false
     if delta.is_none() {
-        if (try git(t.repo, ["show-ref", "--verify", "--quiet", fields[0].clone()])) is .Ok(check) {
+        if read_output(probe(t.repo, ["show-ref", "--verify", "--quiet", fields[0].clone()])) is .Some(check) {
             gone = check.status == .Code(1)
         }
         if !gone { data.unavailable.push("upstream") }

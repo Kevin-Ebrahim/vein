@@ -16,6 +16,7 @@ fn advance(repo: str, message: str = "unrelated") needs { std.sys.Process } fail
 
 fn press(mut b: Browser, code: u32) needs { std.sys.Process, std.sys.Fs } {
     let _ = handle(mut b, .Key { code: code, kind: terminal.KEY_PRESS, mods: 0 })
+    if read_request(b) is .Some(job) { let _ = apply_update(mut b, run_read(job)) }
 }
 
 fn scan(root: str) -> Vec<Tree> needs { std.sys.Process, std.sys.Fs } {

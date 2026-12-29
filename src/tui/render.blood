@@ -192,6 +192,10 @@ fn draw(b: Browser, mut v: tui.View<Msg>) {
     let height = v.height().to_u64()
     let compact = height < 15 || v.width() < 52
     if b.mode is .Existing || b.mode is .Help { draw_picker(b, p, compact, mut v); return }
+    if b.reading.is_some() && (b.mode is .Details || b.mode is .Overlap) {
+        draw_loading(b, p, compact, mut v)
+        return
+    }
     if b.mode is .Overlap { draw_shared(b, p, compact, mut v); return }
     if b.mode is .Details { draw_details(b, p, compact, mut v); return }
     let prompt = b.mode is .Confirm || b.mode is .New

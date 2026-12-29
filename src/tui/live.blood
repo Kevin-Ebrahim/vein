@@ -10,35 +10,27 @@ fn enqueue_scan(mut b: Browser, requests: std.sync.Channel<ScanRequest>) {
     for i in 0..b.trees.len() {
         if !b.trees[i].missing { let _ = b.pending.insert(i) }
     }
-    // Only the latest snapshot matters. The UI is the sole producer.
-    let _ = requests.try_recv()
-    let _ = requests.try_send(ScanRequest { generation: b.generation, rows: b.trees.clone() })
+    replace_request(requests, ScanRequest { generation: b.generation, rows: b.trees.clone() })
 }
 
-fn watch_scans(requests: std.sync.Channel<ScanRequest>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.tasks.Tasks, std.sys.Process, terminal.TermWakeSys } {
-    let current: Option<ScanRequest> = try requests.recv()
+// The UI is the sole producer. Superseding requests cancel and join the
+// previous job before its replacement starts, without blocking the UI.
+fn replace_request<T: std.Portable>(requests: std.sync.Channel<T>, move value: T) {
+    let _ = requests.try_recv()
+    let _ = requests.try_send(move value)
+}
+
+fn watch_latest<T: std.Portable + std.Shareable>(requests: std.sync.Channel<T>, run: T -> () from {}) needs { std.tasks.Tasks } {
+    let current: Option<T> = try requests.recv()
     while current is .Some(request) {
-        let next: Option<ScanRequest> = .None
+        let next: Option<T> = .None
         scope {
-            let worker = fork { refresh_rows(request, inbox, waker) }
+            let worker = fork { run(request) }
             next = try requests.recv()
             std.tasks.Task.cancel(move worker)
         }
         current = move next
     }
-}
-
-fn checked_output(cmd: std.sys.Command) -> Option<std.sys.Output> needs { std.sys.Process } {
-    if std.tasks.scope_cancelled() { return .None }
-    let .Ok(child) = try std.sys.spawn_io(cmd, .{
-        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
-    }) else { return .None }
-    if (try child.wait_within(10_000_000_000)) is .Ok(.Some(_)) {
-        let done: Option<std.sys.Output> = try std.sys.IoChild.close(move child)
-        return done
-    }
-    std.sys.IoChild.abort(move child)
-    .None
 }
 
 fn refresh_rows(request: ScanRequest, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.tasks.Tasks, std.sys.Process, terminal.TermWakeSys } {
@@ -49,13 +41,13 @@ fn refresh_rows(request: ScanRequest, inbox: std.sync.Channel<Msg>, waker: termi
         while primary > 0 && request.rows[primary-1].repo == t.repo { primary -= 1 }
         let changes: Option<u64> = .None
         let behind = false
-        if checked_output(status_probe(t.path)) is .Some(output) {
-            if ok(output) { changes = count_changes(output.stdout) }
+        if read_output(status_probe(t.path)) is .Some(output) {
+            changes = change_count(output)
         }
         let incomplete = changes.is_none()
         if ancestry(t, request.rows[primary]) is .Some(check) {
-            if checked_output(check) is .Some(output) {
-                behind = ok(output)
+            if read_output(check) is .Some(output) {
+                behind = output.status == .Code(0)
                 if !behind && output.status != .Code(1) { incomplete = true }
             } else { incomplete = true }
         }
@@ -64,12 +56,16 @@ fn refresh_rows(request: ScanRequest, inbox: std.sync.Channel<Msg>, waker: termi
     }
 }
 
-fn apply_update(mut b: Browser, msg: Msg) -> tui.Action {
-    let .Checked { generation, index, changes, behind, incomplete } = msg
-    // Refresh, mutation or details may have superseded a pending startup check.
-    if generation != b.generation || !b.pending.remove(index) { return .None }
-    if incomplete { b.failures += 1 }
-    b.trees[index].changes = changes
-    b.trees[index].behind = behind
-    .Redraw
+fn apply_update(mut b: Browser, move msg: Msg) -> tui.Action {
+    match move msg {
+        .Read { id, result } => apply_read(mut b, id, move result),
+        .Checked { generation, index, changes, behind, incomplete } => {
+            // A refresh, mutation or inspection may supersede a pending status check.
+            if generation != b.generation || !b.pending.remove(index) { return .None }
+            if incomplete { b.failures += 1 }
+            b.trees[index].changes = changes
+            b.trees[index].behind = behind
+            .Redraw
+        },
+    }
 }

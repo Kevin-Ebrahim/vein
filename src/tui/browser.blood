@@ -3,8 +3,10 @@ namespace vein
 @derive(Copy)
 enum Mode { Browse, Search, New, Existing, Details, Overlap, Confirm, Help }
 
-@derive(Copy)
-enum Msg { Checked { generation: u64, index: u64, changes: Option<u64>, behind: bool, incomplete: bool = false } }
+enum Msg {
+    Checked { generation: u64, index: u64, changes: Option<u64>, behind: bool, incomplete: bool = false },
+    Read { id: u64, result: ReadResult },
+}
 
 struct Browser {
     root: str,
@@ -13,6 +15,8 @@ struct Browser {
     failures: u64 = 0,
     generation: u64 = 0,
     pending: Set<u64> = Set.new(),
+    read_id: u64 = 0,
+    reading: Option<ReadKind> = .None,
     visible: Vec<u64> = [],
     cursor: u64 = 0,
     mode: Mode = .Browse,
@@ -149,14 +153,9 @@ fn browse_key(mut b: Browser, code: u32) -> tui.Action needs { std.sys.Process, 
         if names.is_empty() { b.note = "No unused local branches"; return .Redraw }
         b.picker = branch_picker(move names)
         b.mode = .Existing
-    } else if code == ' ' {
-        let _ = b.pending.remove(b.visible[b.cursor])
-        b.details = inspect(mut b.trees[b.visible[b.cursor]])
-        b.mode = .Details
-    } else if code == 'o' {
-        b.shared = OverlapView { report: overlap(b.trees[b.visible[b.cursor]], []) }
-        b.mode = .Overlap
-    } else if code == 's' { b.note = "Disk usage  ${format_size(disk_bytes(b.trees[b.visible[b.cursor]].path))}" }
+    } else if code == ' ' { start_read(mut b, .Details) }
+    else if code == 'o' { start_read(mut b, .Overlap) }
+    else if code == 's' { start_read(mut b, .Size) }
     else if code == 'd' {
         let t = b.trees[b.visible[b.cursor]]
         if !b.pending.contains(b.visible[b.cursor]) { b.note = removal_block(t) }
@@ -181,9 +180,14 @@ fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action needs { std.sys.Proc
     if mods == terminal.MOD_CTRL && code == 'c' { return .Quit }
     if mods != 0 && mods != terminal.MOD_SHIFT { return .None }
     b.note = ""
+    if b.reading is .Some(.Size) {
+        cancel_read(mut b)
+        if code == terminal.KEY_ESCAPE { return .Redraw }
+    }
     if b.mode is .Details || b.mode is .Overlap {
         let current = if b.mode is .Details { ' ' } else { 'o' }
         if code == terminal.KEY_ESCAPE || code == 'q' || code == current {
+            cancel_read(mut b)
             b.mode = .Browse
             b.details = Details {}
             b.shared = OverlapView {}
@@ -266,23 +270,35 @@ fn browse(mut b: Browser) -> i32 needs { std.tasks.Tasks, terminal.TermWakeSys, 
     defer std.sync.Channel.release(inbox)
     let requests = std.sync.Channel.new<ScanRequest>(1)
     defer std.sync.Channel.release(requests)
+    let reads = std.sync.Channel.new<Option<ReadRequest>>(1)
+    defer std.sync.Channel.release(reads)
     enqueue_scan(mut b, requests)
     let waker = wake.waker()
     let status = 0i32
     scope {
-        let worker = fork { watch_scans(requests, inbox, waker) }
+        let worker = fork { watch_latest(requests) { req => refresh_rows(req, inbox, waker) } }
+        let reader = fork { watch_latest(reads) { req =>
+            if req is .Some(job) {
+                let result = run_read(job)
+                let _ = inbox.send(move result)
+                let _ = waker.wake()
+            }
+        } }
         status = tui.run(
             mut rt, mut b, config, wake, inbox,
             { mut s, mut v => draw(s, mut v) },
-            { mut s, move msg => apply_update(mut s, msg) },
+            { mut s, move msg => apply_update(mut s, move msg) },
             { mut s, ev, _ =>
                 let generation = s.generation
+                let read_id = s.read_id
                 let action = handle(mut s, ev)
                 if generation != s.generation { enqueue_scan(mut s, requests) }
+                if read_id != s.read_id { replace_request(reads, read_request(s)) }
                 action
             },
         )
         std.tasks.Task.cancel(move worker)
+        std.tasks.Task.cancel(move reader)
     }
     status
 }
