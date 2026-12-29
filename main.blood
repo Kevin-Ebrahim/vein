@@ -46,7 +46,7 @@ fn run() -> u8 needs { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, termin
         }
         return 0
     }
-    let b = Browser { root: move root, trees: move trees }
+    let b = Browser { root: move root, home: move home, trees: move trees }
     filter(mut b, "")
     if browse(mut b) != 0 { return 1 }
     if b.launch.is_empty() { return 0 }

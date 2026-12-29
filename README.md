@@ -25,6 +25,7 @@ Pass a repository or a directory containing repositories up to two levels deep. 
 | Enter | Open the checkout in Neovim |
 | t | Start a shell in the checkout. Use exit to return to the original shell |
 | n | Create a branch and worktree from the selected commit |
+| b | Choose an existing local branch. Type to filter, use ↑ ↓ to select and Enter to add its worktree |
 | d | Request removal. Only y confirms |
 | s | Measure disk usage with du |
 | r | Rescan and keep the selection if possible |
@@ -32,7 +33,7 @@ Pass a repository or a directory containing repositories up to two levels deep. 
 
 The change count is the number of Git status entries with rename detection off. An untracked directory can count as one entry. A `behind` label means the linked commit is a strict ancestor of the primary checkout's current commit. Vein does not contact a remote or check PR status.
 
-New branches such as `feat/search` go under `~/Dev/worktrees/<repo>/feat-search`. The new checkout starts at the selected commit and excludes uncommitted changes. Existing branches and destinations are left alone. If the primary checkout has a `.worktreeinclude`, Vein calls the optional `t3-worktree-include` helper. A helper failure leaves the new checkout in place.
+New branches such as `feat/search` go under `~/Dev/worktrees/<repo>/feat-search`. The new checkout starts at the selected commit and excludes uncommitted changes. Use `b` to reopen a branch after removal. The picker excludes branches already checked out and starts the worktree at the chosen branch’s own tip. Neither action overwrites an existing destination. If the primary checkout has a `.worktreeinclude`, Vein calls the optional `t3-worktree-include` helper. A helper failure leaves the new checkout in place.
 
 Removal keeps the branch. Vein refuses primary, locked, detached, missing and dirty checkouts. After confirmation it checks the registration, branch and commit again, checks for ignored and untracked files, then asks Git to remove the checkout without force. A checkout marked clean can still contain ignored files and be protected.
 

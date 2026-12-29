@@ -22,14 +22,36 @@ fn git_error(out: std.sys.Output) -> str {
     if message.is_empty() { "Git command failed" } else { message }
 }
 
-fn create_tree(t: Tree, branch: str, path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+@derive(Copy)
+enum BranchSource { New, Existing }
+
+fn available_branches(repo: str) -> Option<Vec<str>> needs { std.sys.Process } {
+    // Have Git omit occupied branches without putting arbitrary checkout paths in a line protocol.
+    let .Ok(out) = try git(repo, ["for-each-ref", "--sort=refname",
+        "--format=%(if)%(worktreepath)%(then)%(else)%(refname:lstrip=2)%(end)", "refs/heads/"]) else { return .None }
+    if !ok(out) { return .None }
+    let names: Vec<str> = []
+    for name in out.stdout.lines() {
+        if !name.is_empty() && !name.contains("�") { names.push(name.clone()) }
+    }
+    .Some(move names)
+}
+
+fn create_tree(t: Tree, branch: str, path: str, source: BranchSource = .New) -> str needs { std.sys.Fs, std.sys.Process } {
     if branch.is_empty() || branch.starts_with("-") || branch == "HEAD" {
         return "Enter a new branch name, e.g. feat/search"
     }
     let .Ok(check) = try git(t.repo, ["check-ref-format", "refs/heads/$branch"]) else { return "Cannot check branch" }
     if !ok(check) { return "Invalid branch name" }
     if std.sys.Fs.exists(path) ?? true { return "Destination exists or is inaccessible" }
-    let .Ok(out) = try git(t.repo, ["worktree", "add", "-b", branch.clone(), "--", path.clone(), t.head.clone()]) else {
+    let args: Vec<str> = if source is .Existing {
+        let .Ok(ref) = try git(t.repo, ["show-ref", "--verify", "--quiet", "refs/heads/$branch"]) else { return "Cannot check branch" }
+        if !ok(ref) { return "Local branch no longer exists" }
+        ["worktree", "add", "--no-guess-remote", "--", path.clone(), branch.clone()]
+    } else {
+        ["worktree", "add", "-b", branch.clone(), "--", path.clone(), t.head.clone()]
+    }
+    let .Ok(out) = try git(t.repo, args) else {
         return "Could not start Git"
     }
     if !ok(out) { return git_error(out) }
