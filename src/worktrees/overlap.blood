@@ -1,0 +1,144 @@
+namespace vein
+
+// A path can be committed on a branch and then edited again locally.
+@derive(std.Json, Copy)
+struct Touch {
+    committed: bool,
+    working: bool,
+}
+
+@derive(std.Json)
+struct OverlapHit {
+    path: str,
+    peer_path: str,
+    peer_branch: str,
+    peer_owner: str,
+    ours: Touch,
+    theirs: Touch,
+}
+
+@derive(std.Json)
+struct OverlapIssue {
+    path: str,
+    reason: str,
+}
+
+@derive(std.Json)
+struct OverlapReport {
+    checked: u64 = 0,
+    hits: Vec<OverlapHit> = [],
+    skipped: Vec<OverlapIssue> = [],
+}
+
+fn valid_overlap_path(path: str) -> bool {
+    !path.is_empty() && !path.starts_with("/") && !path.contains("\0") && !path.split("/").contains("..")
+}
+
+fn path_output(dir: str, move args: Vec<str>, paths: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    args.push("--")
+    for path in paths { args.push(path.clone()) }
+    let data = probe_text(dir, args)?
+    if !data.is_empty() && !data.ends_with("\0") { return .None }
+    .Some(move data)
+}
+
+fn working_paths(t: Tree, paths: Vec<str>) -> Option<Set<str>> needs { std.sys.Process } {
+    // Pin .git so a missing checkout cannot silently fall back to an enclosing repository.
+    let .Some(data) = path_output(t.path, ["--literal-pathspecs", "--git-dir=${t.path}/.git",
+        "--work-tree=${t.path}", "status", "--porcelain=v1", "-z", "--no-renames",
+        "--ignore-submodules=none", "--untracked-files=all"], paths) else { return .None }
+    let files: Set<str> = Set.new()
+    for entry in data.split("\0") {
+        if entry.is_empty() { continue }
+        if entry.len() <= 3 || entry.byte(2) != 32 { return .None }
+        let _ = files.insert(entry[3..].clone())
+    }
+    .Some(move files)
+}
+
+// Only the right side's net changes since this pair's common ancestor count.
+// In particular, a branch behind the primary has no commits of its own.
+fn committed_paths(t: Tree, other: Tree, paths: Vec<str>) -> Option<Set<str>> needs { std.sys.Process } {
+    let files: Set<str> = Set.new()
+    if t.head == other.head { return .Some(move files) }
+    let .Some(data) = path_output(t.repo, ["--literal-pathspecs", "diff", "--name-only", "-z",
+        "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+        "--merge-base", other.head.clone(), t.head.clone()], paths) else { return .None }
+    for path in data.split("\0") {
+        if !path.is_empty() { let _ = files.insert(path.clone()) }
+    }
+    .Some(move files)
+}
+
+fn OverlapReport.skip(mut report: OverlapReport, path: str, reason: str) {
+    report.skipped.push(OverlapIssue { path: path.clone(), reason: reason.clone() })
+}
+
+fn compare_peer(mut report: OverlapReport, selected: Tree, working: Set<str>, peer: Tree, paths: Vec<str>) needs { std.sys.Process } {
+    if peer.missing { report.skip(peer.path, "missing"); return }
+    let .Some(other_work) = working_paths(peer, paths) else { report.skip(peer.path, "status_unavailable"); return }
+    let .Some(other_commits) = committed_paths(peer, selected, paths) else { report.skip(peer.path, "history_unavailable"); return }
+
+    let touched: Vec<str> = []
+    for path in other_work.items_view() { touched.push(path.clone()) }
+    for path in other_commits.items_view() {
+        if !other_work.contains(path) { touched.push(path.clone()) }
+    }
+    if touched.is_empty() { report.checked += 1; return }
+    // An old worktree can be thousands of files behind with one local edit.
+    // Scope our diff to its paths when they fit comfortably in a command line.
+    let focused = paths.is_empty() && touched.len() <= 64
+    let .Some(commits) = committed_paths(selected, peer, if focused { touched } else { paths }) else {
+        report.skip(peer.path, "history_unavailable")
+        return
+    }
+    report.checked += 1
+    touched.sort()
+    for path in touched {
+        let ours = Touch { committed: commits.contains(path), working: working.contains(path) }
+        if paths.is_empty() && !ours.committed && !ours.working { continue }
+        report.hits.push(OverlapHit {
+            path: path.clone(), peer_path: peer.path.clone(), peer_branch: peer.branch.clone(),
+            peer_owner: peer.owner(), ours: ours,
+            theirs: Touch { committed: other_commits.contains(path), working: other_work.contains(path) },
+        })
+    }
+}
+
+fn same_checkouts(before: Vec<Tree>, after: Vec<Tree>) -> bool {
+    if before.len() != after.len() { return false }
+    for i in 0..before.len() {
+        let old = before[i]
+        let new = after[i]
+        if old.path != new.path || old.branch != new.branch || old.head != new.head ||
+            old.missing != new.missing || old.lock != new.lock { return false }
+    }
+    true
+}
+
+// With filters, ask which peers touch planned paths even before we edit.
+// Without filters, only return paths that both sides are touching.
+fn overlap(selected: Tree, paths: Vec<str>) -> OverlapReport needs { std.sys.Process } {
+    let report = OverlapReport {}
+    for path in paths {
+        if !valid_overlap_path(path) { report.skip(path, "invalid_path"); return report }
+    }
+    let trees = read_trees(selected.repo)
+    if trees.is_empty() { report.skip(selected.path, "registry_unavailable"); return report }
+    let found = false
+    for row in trees {
+        if row.path == selected.path && row.repo == selected.repo && row.branch == selected.branch &&
+            row.head == selected.head && !row.missing { found = true }
+    }
+    if !found { report.skip(selected.path, "checkout_changed"); return report }
+    if trees.len() == 1 { return report }
+    let .Some(working) = working_paths(selected, paths) else { report.skip(selected.path, "status_unavailable"); return report }
+    for peer in trees {
+        if peer.path != selected.path { compare_peer(mut report, selected, working, peer, paths) }
+    }
+    if !same_checkouts(trees, read_trees(selected.repo)) {
+        report = OverlapReport {}
+        report.skip(selected.path, "registry_changed")
+    }
+    report
+}
