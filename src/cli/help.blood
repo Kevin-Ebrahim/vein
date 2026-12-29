@@ -13,6 +13,10 @@ struct Guide {
 fn command_guide() -> Vec<Guide> {
     [
         Guide { name: "list", usage: "list [ROOT] [--fast]", summary: "List checkouts under ROOT or ~/Dev. --fast skips status and ancestry.", example: "vein list . --json" },
+        Guide { name: "review", usage: "review [ROOT]",
+            summary: "Review linked checkouts for cleanup. Show removal blockers and commits ahead of each primary.",
+            example: "vein review . --json",
+            notes: ["Read-only. Check external workspaces before using remove on an individual checkout."] },
         Guide { name: "inspect", usage: "inspect [PATH]",
             summary: "Inspect a checkout, its changes, ignored paths, upstream and removal blocker. Defaults to the current checkout.",
             example: "vein inspect ../work --json" },

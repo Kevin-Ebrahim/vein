@@ -1,0 +1,43 @@
+namespace vein
+
+// A review is a snapshot, never a removal receipt. Keep local file lists and
+// commit subjects in the on-demand inspector.
+@derive(std.Json)
+struct ReviewRow {
+    checkout: CheckoutInfo,
+    primary: Option<Comparison> = .None,
+    removal_blocker: Option<Problem> = .None,
+    unavailable: Vec<str> = [],
+}
+
+fn ReviewRow.candidate(row: ReviewRow) -> bool {
+    row.removal_blocker.is_none() && row.unavailable.is_empty()
+}
+
+fn review_row(t: Tree) -> ReviewRow needs { std.sys.Process, std.sys.Fs } {
+    let selected = t.clone()
+    let data = check_checkout(mut selected) catch {
+        issue => {
+            selected.changes = .None
+            return ReviewRow { checkout: info(selected), removal_blocker: .Some(move issue), unavailable: ["checkout"] }
+        },
+    }
+    if selected.head != t.head || selected.repo != t.repo {
+        data.removal_blocker = .Some(checkout_changed(t.path))
+        data.unavailable.push("checkout")
+    } else if data.removal_blocker is .Some(issue) {
+        if issue.code == "unknown" || issue.code == "not_checkout" { data.unavailable.push("removal") }
+        if !issue.path.is_empty() && issue.path != selected.path {
+            let blocker = issue.clone()
+            blocker.path = selected.path.clone()
+            data.removal_blocker = .Some(move blocker)
+        }
+    } else if data.primary.is_none() || !data.unavailable.is_empty() {
+        if data.primary.is_none() { data.unavailable.push("primary") }
+        data.removal_blocker = .Some(Problem { code: "unknown", message: "Cannot compare with the primary checkout" })
+    }
+    ReviewRow {
+        checkout: move data.checkout, primary: move data.primary,
+        removal_blocker: move data.removal_blocker, unavailable: move data.unavailable,
+    }
+}

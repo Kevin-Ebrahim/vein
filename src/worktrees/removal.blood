@@ -92,25 +92,28 @@ priv fn check_activity(path: str) needs { std.sys.Fs } fails { Problem } {
     }
 }
 
-// A receipt is an accidental-stale-selection guard, not a credential. Include the
-// linked .git file's identity so recreating the same branch at the same path expires it.
-fn removal_receipt(t: Tree, ignored: bool) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+// Inspection verifies the link before reading local paths. A removal preview
+// or confirmation always resolves it again from the current registration.
+fn check_removal(t: Tree, ignored: bool, verified: Option<std.sys.Stat> = .None) -> std.sys.Stat needs { std.sys.Process, std.sys.Fs } fails { Problem } {
     removable(t)?
     if ignored { fail Problem { code: "ignored", message: "Ignored files present", hint: "Run vein inspect PATH --json to review ignored paths before removal.", path: t.path.clone() } }
-    let link = linked_metadata(t)?
+    let link = verified ?? linked_metadata(t)?
     check_mounts(t.path)?
     check_index(t)?
     check_activity(t.path)?
-    let key = "${t.repo}\0${t.path}\0${t.branch}\0${t.head}\0${link.dev}:${link.inode}:${link.changed.ns}"
-    let id = std.hash.xxh64(std.bytes.of_str(key), 0)
-    "remove-$id"
+    link
 }
 
+// Include the linked .git file's identity so recreating the same branch at
+// the same path expires an earlier receipt.
 fn plan_removal(t: Tree) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem } {
     let row = revalidate(t)?
     let .Some(files) = local_files(row.path) else { fail unchecked(row.path) }
     row.changes = .Some(files.changed.len())
-    removal_receipt(row, !files.ignored.is_empty())?
+    let link = check_removal(row, !files.ignored.is_empty())?
+    let key = "${row.repo}\0${row.path}\0${row.branch}\0${row.head}\0${link.dev}:${link.inode}:${link.changed.ns}"
+    let id = std.hash.xxh64(std.bytes.of_str(key), 0)
+    "remove-$id"
 }
 
 fn remove_checked(t: Tree, receipt: str) needs { std.sys.Process, std.sys.Fs } fails { Problem } {

@@ -61,12 +61,7 @@ priv fn distance(t: Tree, base: str) -> Option<Distance> needs { std.sys.Process
     .Some(Distance { ahead: ahead?, behind: behind? })
 }
 
-priv fn compare_refs(t: Tree, primary: Tree, mut data: Inspection) needs { std.sys.Process } {
-    if !t.primary() && primary.primary() {
-        let delta = distance(t, primary.head)
-        if delta.is_none() { data.unavailable.push("primary") }
-        data.primary = .Some(Comparison { name: primary.label(), distance: move delta })
-    }
+priv fn compare_upstream(t: Tree, mut data: Inspection) needs { std.sys.Process } {
     if t.branch.is_empty() { return }
     let .Some(out) = probe_text(t.repo, ["for-each-ref", "--format=%(upstream)%00%(upstream:short)",
         "refs/heads/${t.branch}"]) else { data.unavailable.push("upstream"); return }
@@ -83,9 +78,9 @@ priv fn compare_refs(t: Tree, primary: Tree, mut data: Inspection) needs { std.s
     data.upstream = .Some(Comparison { name: fields[1].clone(), distance: move delta, gone })
 }
 
-// Only the selected row is refreshed. Use the same facts for scripts and the
-// terminal, including unknown values and the exact reason removal is blocked.
-fn inspect_checkout(mut selected: Tree, measure: bool = true) -> Inspection needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+// Review and details share a fresh registry entry, primary comparison and
+// removal checks. Only details need the commit, upstream and disk usage.
+fn check_checkout(mut selected: Tree) -> Inspection needs { std.sys.Process, std.sys.Fs } fails { Problem } {
     let trees = read_trees(selected.repo)
     for row in trees {
         if row.path != selected.path || row.branch != selected.branch { continue }
@@ -95,25 +90,21 @@ fn inspect_checkout(mut selected: Tree, measure: bool = true) -> Inspection need
             data.removal_blocker = .Some(Problem { code: "missing", message: "Worktree is missing" })
             return data
         }
-        if !row.primary() { let _ = linked_metadata(row)? }
-        if !row.unborn() {
-            data.commit = latest(row)
-            if data.commit.is_none() { data.unavailable.push("commit") }
-            compare_refs(row, trees[0], mut data)
-        }
-        if measure {
-            data.disk_bytes = disk_bytes(row.path)
-            if data.disk_bytes.is_none() { data.unavailable.push("disk_bytes") }
-        }
+        let link: Option<std.sys.Stat> = .None
+        if !row.primary() { link = .Some(linked_metadata(row)?) }
         let compared = false
-        if data.primary is .Some(p) && p.distance is .Some(delta) {
-            compared = true
-            selected.behind = !row.branch.is_empty() && delta.ahead == 0 && delta.behind > 0
+        if !row.unborn() && !row.primary() && trees[0].primary() {
+            let delta = distance(row, trees[0].head)
+            if delta is .Some(d) {
+                compared = true
+                selected.behind = !row.branch.is_empty() && d.ahead == 0 && d.behind > 0
+            } else { data.unavailable.push("primary") }
+            data.primary = .Some(Comparison { name: trees[0].label(), distance: move delta })
         }
         data.files = local_files(row.path)
         if data.files is .Some(files) {
             selected.changes = .Some(files.changed.len())
-            if (try removal_receipt(selected, !files.ignored.is_empty())) is .Err(err) {
+            if (try check_removal(selected, !files.ignored.is_empty(), link)) is .Err(err) {
                 data.removal_blocker = .Some(move err)
             }
         } else {
@@ -126,4 +117,19 @@ fn inspect_checkout(mut selected: Tree, measure: bool = true) -> Inspection need
     selected.changes = .None
     selected.behind = false
     fail checkout_changed(selected.path)
+}
+
+fn inspect_checkout(mut selected: Tree, measure: bool = true) -> Inspection needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let data = check_checkout(mut selected)?
+    if selected.missing { return data }
+    if !selected.unborn() {
+        data.commit = latest(selected)
+        if data.commit.is_none() { data.unavailable.push("commit") }
+        compare_upstream(selected, mut data)
+    }
+    if measure {
+        data.disk_bytes = disk_bytes(selected.path)
+        if data.disk_bytes.is_none() { data.unavailable.push("disk_bytes") }
+    }
+    data
 }
