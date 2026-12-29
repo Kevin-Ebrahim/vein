@@ -12,6 +12,7 @@ struct Options {
     confirm: Option<str>,
     dry_run: bool,
     fast: bool,
+    all: bool,
     json: bool,
     @cli.Command(positional: true)
     words: Vec<str>,
@@ -49,7 +50,7 @@ fn validate_args(o: Options, op: str, operands: Vec<str>) fails { Problem } {
     if !o.reserve.is_empty() && (o.owner.is_none() || (op != "ensure" && op != "claim")) {
         fail usage("Use --reserve PATH with --owner ID on ensure or claim")
     }
-    let invalid = (o.fast && op != "list") || (o.owner.is_some() && !claim && op != "ensure" && op != "setup") ||
+    let invalid = (o.all && op != "overlap") || (o.fast && op != "list") || (o.owner.is_some() && !claim && op != "ensure" && op != "setup") ||
         (o.dry_run && op != "remove" && op != "ensure") || (o.confirm.is_some() && (op != "remove" || o.dry_run)) ||
         (o.base.is_some() && op != "ensure")
     if invalid { fail usage("Check the required and supported options for vein $op") }

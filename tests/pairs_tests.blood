@@ -1,0 +1,41 @@
+namespace vein
+
+test "a coordinator can see sibling conflicts once from a clean primary" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-pairs")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("project")?
+        let a = temp.join("a")?
+        let b = temp.join("b")?
+        let c = temp.join("c")?
+        init_repo(root)?
+        let primary = checkout(root)?
+        let _ = provision(primary, Request { branch: "one", path: a.clone(), owner: "task-1" })?
+        let _ = provision(primary, Request { branch: "two", path: b.clone(), owner: "task-2", reserve: ["plans"] })?
+        assert create_tree(primary, "manual", c).is_empty()
+        std.sys.write_text(temp.join("a/ui")?, "committed")?
+        assert ok(git(a, ["add", "ui"])?)
+        advance(a)?
+        std.sys.write_text(temp.join("b/ui")?, "staged")?
+        assert ok(git(b, ["add", "ui"])?)
+        std.sys.write_text(temp.join("c/plans")?, "manual work")?
+        std.sys.write_text(temp.join("c/unrelated")?, "only in c")?
+        assert overlap(primary, []).hits.is_empty()
+        let o = cli.parse<Options>(["overlap", "--all", "--json", "-C", root.clone()])?
+        let output = overlap_command(o, [])?
+        let data = std.json.decode<Envelope<OverlapReport>>(output.out)?.data
+        assert output.code == 0 && data.checked == 6 && data.hits.len() == 2
+        let h = data.hits[0]
+        assert h.path == "ui" && h.local_owner == "task-1" && h.peer_owner == "task-2"
+        assert h.ours.committed && h.theirs.working && h.peer_path == b
+        assert data.hits[1].kind == "reservation" && data.hits[1].path == "plans"
+        let focused = std.json.decode<Envelope<OverlapReport>>(overlap_command(o, ["ui", "unrelated"])?.out)?.data
+        assert focused.checked == 6 && focused.hits.len() == 1 && focused.hits[0].path == "ui"
+        std.sys.Fs.remove_tree(c)?
+        let partial = overlap_command(o, [])?
+        let report = std.json.decode<Envelope<OverlapReport>>(partial.out)?.data
+        assert partial.code == 3 && report.hits.len() == 1 && report.checked == 3
+        assert report.skipped.len() == 1 && report.skipped[0].path == c
+    }
+}

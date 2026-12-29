@@ -14,6 +14,8 @@ struct OverlapHit {
     kind: str,
     local_path: str,
     path: str,
+    local_checkout: str,
+    local_branch: str,
     peer_path: str,
     peer_branch: str,
     local_owner: str,
@@ -26,10 +28,13 @@ struct OverlapHit {
 struct OverlapIssue {
     path: str,
     reason: str,
+    compared_with: str = "",
 }
 
 @derive(std.Json)
 struct OverlapReport {
+    all: bool = false,
+    worktrees: u64 = 0,
     checked: u64 = 0,
     hits: Vec<OverlapHit> = [],
     skipped: Vec<OverlapIssue> = [],
@@ -189,6 +194,7 @@ fn OverlapReport.record(mut report: OverlapReport, here: OverlapRead, peer: Over
     local: str, path: str, ours: Touch, theirs: Touch) {
     report.hits.push(OverlapHit {
         kind: kind.clone(), local_path: local.clone(), path: path.clone(),
+        local_checkout: here.tree.path.clone(), local_branch: here.tree.branch.clone(),
         peer_path: peer.tree.path.clone(), peer_branch: peer.tree.branch.clone(),
         local_owner: here.claim.owner.clone(), peer_owner: peer.claim.owner.clone(),
         ours: ours.with_claim(here.claim, local), theirs: theirs.with_claim(peer.claim, path),
@@ -278,7 +284,7 @@ fn compare_peer(mut report: OverlapReport, here: OverlapRead, peer: OverlapRead)
         let .Some(their_touch) = theirs.lookup(path) else { continue }
         let matches = pairs.take_or_default(path)
         if matches.is_empty() {
-            if !filtered && !ours.contains(path) { continue }
+            if (!filtered || report.all) && !ours.contains(path) { continue }
             matches.push(peer.scope.blocked.lookup(path) ?? path.clone())
         }
         matches.sort()
@@ -289,49 +295,6 @@ fn compare_peer(mut report: OverlapReport, here: OverlapRead, peer: OverlapRead)
     }
     reserved_edits(mut report, here, peer, theirs, true, first)
     reserved_edits(mut report, here, peer, ours, false, first)
-}
-
-fn same_checkouts(before: Vec<Tree>, after: Vec<Tree>) -> bool {
-    if before.len() != after.len() { return false }
-    for i in 0..before.len() {
-        let old = before[i]
-        let new = after[i]
-        if old.path != new.path || old.branch != new.branch || old.head != new.head ||
-            old.location != new.location || old.lock != new.lock { return false }
-    }
-    true
-}
-
-// With filters, ask which peers touch planned paths even before we edit.
-// Without filters, only return paths that both sides are touching.
-fn overlap(selected: Tree, paths: Vec<str>) -> OverlapReport needs { std.sys.Process, std.sys.Fs } {
-    let report = OverlapReport {}
-    for path in paths {
-        if !valid_overlap_path(path) { report.skip(path, "invalid_path"); return report }
-    }
-    let trees = read_trees(selected.repo)
-    if trees.is_empty() { report.skip(selected.path, "registry_unavailable"); return report }
-    let found = false
-    for row in trees {
-        if row.path == selected.path && row.repo == selected.repo && row.branch == selected.branch &&
-            row.head == selected.head && row.lock == selected.lock && row.location is .Present { found = true }
-    }
-    if !found { report.skip(selected.path, "checkout_changed"); return report }
-    if trees.len() == 1 { return report }
-    let here = read_overlap(selected, paths)
-    if !here.issue.is_empty() { report.skip(selected.path, here.issue); return report }
-    for row in trees {
-        if row.path == selected.path { continue }
-        let peer = read_overlap(row, paths)
-        let first = report.hits.len()
-        compare_peer(mut report, here, peer)
-        if !paths.is_empty() { planned_paths(mut report, here, peer, paths, first) }
-    }
-    if !same_checkouts(trees, read_trees(selected.repo)) {
-        report = OverlapReport {}
-        report.skip(selected.path, "registry_changed")
-    }
-    report
 }
 
 fn OverlapHit.label(hit: OverlapHit) -> str {

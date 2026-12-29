@@ -39,24 +39,26 @@ fn path_command(o: Options, branch: str) -> Reply needs { std.sys.Process, std.s
     fail Problem { code: "not_found", message: "Branch has no registered checkout", hint: "Check vein list . for local checkouts." }
 }
 
-fn overlap_command(o: Options, paths: Vec<str>) -> Reply needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+fn overlap_command(o: Options, paths: Vec<str>) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } fails { Problem } {
     for path in paths {
         if !valid_overlap_path(path) { fail usage("Use literal repository-relative paths without ..") }
     }
     let row = checkout(o.directory())?
-    let report = overlap(row, paths)
-    let text = "${report.hits.len()} matches · ${report.checked} checked · ${report.skipped.len()} skipped\n"
+    let report = if o.all { overlap_all(row, paths) } else { overlap(row, paths) }
+    let unit = if o.all { "pairs checked" } else { "checked" }
+    let text = "${report.hits.len()} matches · ${report.checked} $unit · ${report.skipped.len()} skipped\n"
     if !o.json {
         for hit in report.hits {
-            let peer = if hit.peer_branch.is_empty() { hit.peer_path.clone() } else { hit.peer_branch.clone() }
-            let owner = if hit.peer_owner.is_empty() { "" } else { " @${hit.peer_owner}" }
-            let kind = if hit.kind == "file_directory" { "  file/directory" }
-                else if hit.ours.reserved { "  reserved here · ${display(hit.local_path)}" }
-                else if hit.theirs.reserved && hit.label() != hit.path { " · ${display(hit.path)}" }
-                else { "" }
-            text.push("  ${display(hit.label())}  ${display(peer)}$owner  ${touch_label(hit.theirs)}$kind\n")
+            let peer = hit.side(false)
+            let local = if o.all { "${display(hit.side(true))} ↔ " } else { "" }
+            let kind = if hit.kind == "file_directory" { "  file/directory" } else { "" }
+            text.push("  ${display(hit.label())}  $local${display(peer)}  ${touch_label(hit.ours)} / ${touch_label(hit.theirs)}$kind\n")
+            if hit.ours.reserved || hit.theirs.reserved { text.push("    ${display(hit.context())}\n") }
         }
-        for skip in report.skipped { text.push("  skipped  ${display(skip.path)}  ${skip.reason}\n") }
+        for skip in report.skipped {
+            let pair = if skip.compared_with.is_empty() { "" } else { " ↔ ${display(skip.compared_with)}" }
+            text.push("  skipped  ${display(skip.path)}$pair  ${skip.reason}\n")
+        }
     }
     let error: Option<Problem> = .None
     if !report.skipped.is_empty() {

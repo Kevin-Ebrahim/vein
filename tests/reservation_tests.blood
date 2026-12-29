@@ -106,7 +106,7 @@ test "overlap pairs intentions with another agent's query, edits and commit" {
 }
 
 test "overlap JSON keeps committed, working and reserved facts together in both directions" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert !redirected_git()
         let temp = std.r#test.TempDir.with_prefix("vein-overlap")?
         defer std.r#test.TempDir.close_quiet(move temp)

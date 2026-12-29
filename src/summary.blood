@@ -71,3 +71,11 @@ fn short_head(t: Tree) -> str {
     if t.head.len() < 8 || t.unborn() { return "—" }
     t.head[..t.head.floor_char_boundary(8)].clone()
 }
+
+fn OverlapHit.side(hit: OverlapHit, local: bool) -> str {
+    let branch = if local { hit.local_branch } else { hit.peer_branch }
+    let path = if local { hit.local_checkout } else { hit.peer_path }
+    let name = if branch.is_empty() { path } else { branch }
+    let owner = if local { hit.local_owner } else { hit.peer_owner }
+    if owner.is_empty() { name.clone() } else { "$name @$owner" }
+}
