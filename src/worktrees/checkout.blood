@@ -39,7 +39,7 @@ fn checkout_changed(path: str) -> Problem {
     Problem { code: "changed_checkout", message: "Checkout changed since selection", hint: "Refresh before trying again.", path: path.clone() }
 }
 
-fn revalidate(t: Tree) -> Tree needs { std.sys.Process } fails { Problem } {
+fn revalidate(t: Tree) -> Tree needs { std.sys.Process, std.sys.Fs } fails { Problem } {
     registered_checkout(t, read_trees(t.repo))?
 }
 

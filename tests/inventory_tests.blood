@@ -50,6 +50,35 @@ test "a stale status path stays unknown without suppressing other checkouts" {
     }
 }
 
+test "an offline locked checkout stays missing and retains its reservations" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-offline")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        let path = temp.join("peer")?
+        init_repo(repo)?
+        let base = checkout(repo)?
+        let req = Request { source: .Ensure, branch: "topic", path: path.clone(), owner: "first", reserve: ["src"] }
+        let _ = provision(base, req)?
+        std.sys.Fs.remove_tree(path)?
+        for fast in [true, false] {
+            let result = inventory(repo, fast)
+            assert result.failures.is_empty() && result.trees.len() == 2
+            let peer = info(result.trees[1])
+            assert peer.missing && peer.changes.is_none() && peer.locked
+            assert peer.owner == "first" && peer.reserved == ["src"]
+        }
+        let opts = cli.parse<Options>(["path", "topic", "-C", repo.clone()])?
+        assert (try path_command(opts, "topic")) is .Err(e) && e.code == "missing"
+        let conflict = make_claim("second", ["src/components"])?
+        assert (try check_reservations(conflict, read_trees(repo))) is .Err(e) && e.code == "reserved"
+        std.sys.Fs.create_dir(path)?
+        assert (try provision(base, req)) is .Err(e) && e.code == "missing"
+        assert !std.sys.Fs.exists(std.path.join(path, ".git"))?
+    }
+}
+
 test "porcelain keeps paths intact and recognises detached, locked and stale entries" {
     let data = "worktree /dev/my repo\0HEAD abc\0branch refs/heads/main\0\0worktree /two\nlines \0HEAD def\0detached\0locked reason\0\0worktree /old\0prunable gone\0\0"
     let ts = parse_trees(data)

@@ -131,17 +131,31 @@ fn registry(dir: str) -> std.sys.Command {
     probe(dir, ["worktree", "list", "--porcelain", "-z"])
 }
 
-fn registry_entries(out: std.sys.BytesOutput) -> Vec<Tree> {
-    if out.status != .Code(0) || out.truncated || out.timed_out { return [] }
+fn registry_entries(out: std.sys.BytesOutput) -> Scan needs { std.sys.Fs } {
+    let result = Scan {}
+    if out.status != .Code(0) || out.truncated || out.timed_out { return result }
     // Refuse unrepresentable paths without confusing a real U+FFFD with lossy decoding.
-    let .Ok(data) = try std.text.from_utf8_slice(out.stdout.view_of()) else { return [] }
-    if !data.ends_with("\0\0") { return [] }
-    parse_trees(data)
+    let .Ok(data) = try std.text.from_utf8_slice(out.stdout.view_of()) else { return result }
+    if !data.ends_with("\0\0") { return result }
+    result.trees = parse_trees(data)
+    // Git skips its pruning check for locked worktrees and can mark an
+    // inaccessible checkout prunable. Confirm absence without losing its claim.
+    for i in 0..result.trees.len() {
+        let t = result.trees[i]
+        if !t.locked() && !t.missing { continue }
+        if (try std.sys.Fs.lstat(std.path.join(t.path, ".git"))) is .Err(e) {
+            let missing = e.kind is .NotFound || e.kind is .NotDir
+            if !missing { result.failures.push(t.path.clone()) }
+            result.trees[i].missing = missing
+        }
+    }
+    result
 }
 
-fn read_trees(dir: str) -> Vec<Tree> needs { std.sys.Process } {
+fn read_trees(dir: str) -> Vec<Tree> needs { std.sys.Process, std.sys.Fs } {
     let .Some(out) = read_output(registry(dir)) else { return [] }
-    registry_entries(out)
+    let result = registry_entries(out)
+    move result.trees
 }
 
 fn discover(root: str, depth: u64, mut dirs: Vec<str>, mut failures: Vec<str>) needs { std.sys.Fs } {
@@ -244,13 +258,15 @@ fn inventory(root: str, fast: bool = false) -> Scan needs { std.sys.Process, std
     let outputs = run_queries(queries)
     let seen: Set<str> = Set.new()
     for i in 0..dirs.len() {
-        let entries = if i < outputs.len() { registry_entries(outputs[i]) } else { [] }
-        if entries.is_empty() {
+        let entries = if i < outputs.len() { registry_entries(outputs[i]) } else { Scan {} }
+        if entries.trees.is_empty() {
             result.failures.push(dirs[i].clone())
             continue
         }
-        if !seen.insert(entries[0].repo.clone()) { continue }
-        for t in move entries { result.trees.push(move t) }
+        if !seen.insert(entries.trees[0].repo.clone()) { continue }
+        // A full scan will check access again with git status.
+        if fast { for path in move entries.failures { result.failures.push(move path) } }
+        for t in move entries.trees { result.trees.push(move t) }
     }
     if !fast { check_rows(mut result) }
     result
