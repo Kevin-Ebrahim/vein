@@ -33,8 +33,7 @@ fn path_command(o: Options, branch: str) -> Reply needs { std.sys.Process, std.s
     if registered_branch(read_trees(from.repo), branch)? is .Some(t) {
         t.require_present()?
         if !t.primary() { let _ = linked_metadata(t)? }
-        if !o.json && display(t.path) != t.path { fail usage("Use --json for a path containing control characters") }
-        return response("path", o.json, info(t), "${t.path}\n")
+        return path_reply("path", t, o.json)?
     }
     fail Problem { code: "not_found", message: "Branch has no registered checkout", hint: "Check vein list . for local checkouts." }
 }

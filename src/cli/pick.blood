@@ -1,0 +1,22 @@
+namespace vein
+
+fn unique_pick(scan: Scan, home: str, query: str) -> Tree fails { Problem } {
+    if !scan.failures.is_empty() {
+        fail Problem { code: "partial", message: "Cannot resolve a unique checkout from a partial scan",
+            hint: "Use vein list --fast --json to check scan failures or narrow the root with -C." }
+    }
+    let matches = matching_rows(scan.trees, home, query, .Resolve)
+    if matches.is_empty() { fail Problem { code: "not_found", message: "No matching checkout", hint: "Check vein list --fast or try a shorter query." } }
+    if matches.len() != 1 {
+        fail Problem { code: "ambiguous", message: "${matches.len()} worktrees match",
+            hint: "Add a project, branch, path or @owner, or narrow the root with -C." }
+    }
+    scan.trees[matches[0]].clone()
+}
+
+fn pick_reply(t: Tree, json: bool) -> Reply needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    t.require_present()?
+    let current = registered_checkout(t, [checkout(t.path, true)?])?
+    if current.lock != t.lock { fail checkout_changed(t.path) }
+    path_reply("pick", current, json)?
+}

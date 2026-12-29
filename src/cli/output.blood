@@ -1,5 +1,24 @@
 namespace vein
 
+fn display(value: str) -> str {
+    if !terminal.has_term_hazard(value) { return value.clone() }
+    let result = ""
+    for c in value.chars() {
+        if terminal.is_term_hazard(c) { result.push("?") }
+        else { result.push_scalar(c) }
+    }
+    result
+}
+
+// Only machine output can represent arbitrary paths in a single result.
+// Never feed a sanitized substitute to the caller's cd command.
+fn path_reply(op: str, t: Tree, json: bool) -> Reply fails { Problem } {
+    if !json && terminal.has_term_hazard(t.path) {
+        fail usage("Use --json for a path containing control characters")
+    }
+    response(op, json, info(t), "${t.path}\n")
+}
+
 struct Reply {
     out: str = "",
     err: str = "",

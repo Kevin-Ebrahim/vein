@@ -1,14 +1,5 @@
 namespace vein
 
-fn display(value: str) -> str {
-    let result = ""
-    for c in value.chars() {
-        if c < 32 || (c >= 127 && c <= 159) { result.push("?") }
-        else { result.push_scalar(c) }
-    }
-    result
-}
-
 fn launch(dir: str, app: str) -> u8 needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let program = if app == "shell" { std.sys.Env.var("SHELL") ?? "/bin/sh" } else { "nvim" }
     let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(program))]
@@ -36,7 +27,7 @@ fn focus_startup(mut b: Browser, explicit_root: str, cwd: str) {
     filter(mut b, preferred)
 }
 
-fn run() -> u8 needs { std.tasks.Tasks, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn run() -> u8 needs { PickerFd, std.tasks.Tasks, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
     let json = flag_requested(args, "--json")
     let o = cli.parse_bytes<Options>(std.os.args_bytes()) catch {
@@ -62,27 +53,42 @@ fn run() -> u8 needs { std.tasks.Tasks, terminal.TermWakeSys, std.os.Libc, std.o
     let op = if implicit { if plain { "list" } else { "browse" } } else { first.clone() }
     let operands = if implicit { o.words.clone() } else { o.words.slice(1, o.words.len()) }
     if !implicit && !known { return write_reply(rejected("vein", json, usage("Unknown command or missing directory")))? }
-    if op != "browse" {
+    if op != "browse" && op != "pick" {
         let answer = command(o, op, operands, home) catch { err => rejected(op, o.json, err) }
         return write_reply(answer)?
     }
     validate_args(o, op, operands) catch { err => return write_reply(rejected(op, json, err))? }
-    let root = o.root(home, operands)
+    let picking = op == "pick"
+    let root = if picking { o.root(home, []) } else { o.root(home, operands) }
     if !(std.sys.Fs.exists(root) ?? false) {
-        std.sys.Stdio.eprintln("No such directory: ${display(root)}")
-        return 1
+        return write_reply(rejected(op, json, Problem { code: "not_found", message: "No such directory", path: root.clone() }))?
     }
     let result = inventory(root, true)
+    let query = if picking { std.text.join(operands, " ") } else { "" }
+    if picking && (o.json || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) || result.trees.is_empty()) {
+        let answer = try {
+            let row = unique_pick(result, home, query)?
+            pick_reply(row, json)?
+        } catch { err => rejected(op, json, err) }
+        return write_reply(answer)?
+    }
     let b = Browser { root: move root, home: move home, failures: result.failures.len(), trees: move result.trees }
-    let explicit_root = if o.repo.is_some() || !operands.is_empty() { std.sys.Fs.resolve(b.root) ?? "" } else { "" }
+    if picking { b.query = move query; b.mode = .Pick }
+    let explicit_root = if o.repo.is_some() || (!picking && !operands.is_empty()) { std.sys.Fs.resolve(b.root) ?? "" } else { "" }
     focus_startup(mut b, explicit_root, std.sys.Fs.resolve(".") ?? "")
+    if picking {
+        if choose(mut b) != 0 { std.sys.Stdio.eprintln("vein: Cannot open picker terminal"); return 1 }
+        if !b.accepted { return 1 }
+        let answer = pick_reply(b.trees[b.visible[b.cursor]], false) catch { err => rejected(op, false, err) }
+        return write_reply(answer)?
+    }
     if browse(mut b) != 0 { return 1 }
     if b.launch.is_empty() { return 0 }
     launch(b.trees[b.visible[b.cursor]].path, b.launch)?
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.tasks.PoolTasks, terminal.TermWakeSys, std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    provide { PickerFd, std.tasks.PoolTasks, terminal.TermWakeSys, std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
         run()?
     }
 }

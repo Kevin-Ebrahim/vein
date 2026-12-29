@@ -56,7 +56,7 @@ fn validate_args(o: Options, op: str, operands: Vec<str>) fails { Problem } {
     if invalid { fail usage("Check the required and supported options for vein $op") }
     if op == "list" || op == "review" || op == "browse" || op == "inspect" {
         if operands.len() > 1 { fail usage("Expected at most one root directory") }
-    } else if op != "overlap" && operands.len() != 1 { fail usage("Expected one argument for vein $op") }
+    } else if op != "overlap" && op != "pick" && operands.len() != 1 { fail usage("Expected one argument for vein $op") }
     if o.owner == .Some("") || o.base == .Some("") || o.repo == .Some("") || o.confirm == .Some("") || operands.contains("") { fail usage("Empty arguments are not allowed") }
 }
 

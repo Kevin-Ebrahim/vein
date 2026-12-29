@@ -23,12 +23,6 @@ fn ink(v: tui.View<Msg>) -> Ink {
     Ink {}
 }
 
-fn short_path(home: str, path: str) -> str {
-    if home.starts_with("/") && path.starts_with("$home/") { return "~${path[home.len()..]}" }
-    if path == home && !home.is_empty() { return "~" }
-    path.clone()
-}
-
 fn page_box(compact: bool) -> tui.Box {
     tui.Box { width: .Fill, height: .Fill, padding: .all(if compact { 0 } else { 1 }) }
 }
@@ -106,7 +100,7 @@ fn draw_list(b: Browser, p: Ink, compact: bool, room: u64, mut v: tui.View<Msg>)
         if count == 0 {
             let empty = if b.failures > 0 { " Could not read all repositories" } else { " No Git worktrees found" }
             v.text(if b.trees.is_empty() { empty } else { " No matching worktrees" }, .{ bold: true })
-            v.text(if b.trees.is_empty() { " Check the root and press r to refresh." } else { " Esc clears the filter." }, .{ foreground: p.muted })
+            v.text(if b.trees.is_empty() { " Check the root and press r to refresh." } else if b.mode is .Pick { " Ctrl-U clears the filter." } else { " Esc clears the filter." }, .{ foreground: p.muted })
         }
         for i in start..end {
             let t = b.trees[b.visible[i]]
@@ -169,10 +163,10 @@ fn draw_footer(b: Browser, p: Ink, mut v: tui.View<Msg>) {
     if b.mode is .Confirm || b.mode is .New { draw_prompt(b, p, mut v); return }
     let path = short_path(b.home, b.selected_path())
     v.text_untrusted(" $path", .{ width: .Fill, foreground: p.muted, cut: .Middle })
-    if b.mode is .Search {
+    if b.mode is .Search || b.mode is .Pick {
         v.row(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
             hint(mut v, p, "↑↓", "select")
-            hint(mut v, p, "Enter", "apply")
+            hint(mut v, p, "Enter", if b.mode is .Pick { "pick" } else { "apply" })
             if width >= 52 { hint(mut v, p, "Ctrl-U", "clear") }
             hint(mut v, p, "Esc", "cancel")
         }
@@ -213,9 +207,10 @@ fn draw(b: Browser, mut v: tui.View<Msg>) {
     let prompt = b.mode is .Confirm || b.mode is .New
     let overhead = if compact { 3u64 } else { 8u64 }
     let room = room_for(height, overhead + if prompt && (compact || !b.review.active) { 1 } else { 0 })
-    let title = if b.mode is .Search { b.query.clone() } else if b.review.active { review_title(b, compact) } else if b.query.is_empty() { short_path(b.home, b.root) } else { "/ ${b.query}" }
+    let searching = b.mode is .Search || b.mode is .Pick
+    let title = if searching { b.query.clone() } else if b.review.active { review_title(b, compact) } else if b.query.is_empty() { short_path(b.home, b.root) } else { "/ ${b.query}" }
     v.col(page_box(compact)) { mut v =>
-        heading(mut v, p, title, b.visible.len(), b.cursor, b.failures + b.scan_errors, b.mode is .Search)
+        heading(mut v, p, title, b.visible.len(), b.cursor, b.failures + b.scan_errors, searching)
         if !compact && !b.review.active { v.spacer(.Fill, .Fixed(1)) }
         draw_list(b, p, compact, room, mut v)
         if !compact { v.divider(.{ foreground: p.rule }) }

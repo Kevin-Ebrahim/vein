@@ -3,8 +3,10 @@
 
 import json
 import os
+import select
 import subprocess
 import sys
+import termios
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -107,6 +109,40 @@ class VeinCLI(unittest.TestCase):
         """)
         data = self.vein("ensure", "topic", status=3, error="partial")
         self.assertEqual((data["action"], data["setup"]), ("reuse", "checkout_failed"))
+
+    def test_automation_never_resumes_a_different_owner_by_prefix(self):
+        first = self.vein("ensure", "one", "--owner", "job-1")
+        self.vein("ensure", "two", "--owner", "job-10")
+        self.assertEqual(self.vein("pick", "-C", ".", "@job-1")["path"], first["path"])
+        self.vein("release", first["path"], "--owner", "job-1")
+        self.vein("pick", "-C", ".", "@job-1", status=1, error="not_found")
+
+    def test_pick_keeps_terminal_output_out_of_a_captured_path(self):
+        # Match command substitution. stdin and stderr are a terminal, stdout is a pipe.
+        for key, status, expected in [(b"\r", 0, os.fsencode(self.repo) + b"\n"), (b"\x1b", 1, b"")]:
+            with self.subTest(key=key):
+                master, slave = os.openpty()
+                self.addCleanup(os.close, master)
+                self.addCleanup(os.close, slave)
+                termios.tcsetwinsize(slave, (16, 80))
+                before = termios.tcgetattr(slave)
+                with subprocess.Popen(
+                    [VEIN, "-C", ".", "pick", "main"], cwd=self.repo,
+                    env={**self.env, "TERM": "xterm-256color"}, stdin=slave, stderr=slave,
+                    stdout=subprocess.PIPE,
+                ) as process:
+                    try:
+                        screen = b""
+                        while b"Enter" not in screen:
+                            self.assertTrue(select.select([master], [], [], 3)[0], "picker did not render")
+                            screen += os.read(master, 8192)
+                        os.write(master, key)
+                        out, _ = process.communicate(timeout=5)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                    self.assertEqual((process.returncode, out), (status, expected))
+                    self.assertEqual(termios.tcgetattr(slave), before)
 
     def test_lifecycle_through_symlinked_workspace(self):
         storage = self.home / "workspace storage"

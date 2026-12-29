@@ -1,0 +1,19 @@
+namespace vein
+
+extern service PickerFd {
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+}
+
+// tui.run opens descriptors 0 and 1. Only the selector runs with stdout
+// pointed at the terminal. FD_CLOEXEC prevents Git inheriting the result pipe.
+// The UI joins its workers and closes the terminal before stdout is restored.
+fn choose(mut b: Browser) -> i32 needs { PickerFd, std.tasks.Tasks, terminal.TermWakeSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let dupfd_cloexec = 1030i32 // Linux F_DUPFD_CLOEXEC
+    let .Ok(saved) = try std.os.Libc.fcntl(1, dupfd_cloexec, 3) else { return 1 }
+    let pipe = std.os.from_raw(saved)
+    defer std.os.close_quiet(move pipe)
+    if (try PickerFd.dup2(2, 1)).is_err() { return 1 }
+    let status = browse(mut b)
+    if (try PickerFd.dup2(saved, 1)).is_err() { return 1 }
+    status
+}

@@ -2,7 +2,7 @@ Package {
     name: "vein"
     version: "0.1.0"
     entry: "vein.main"
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["dup2"] }
     deps: [
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }

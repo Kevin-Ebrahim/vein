@@ -1,7 +1,7 @@
 namespace vein
 
 @derive(Copy)
-enum Mode { Browse, Search, New, Existing, Details, Overlap, Confirm, Help }
+enum Mode { Browse, Search, Pick, New, Existing, Details, Overlap, Confirm, Help }
 
 enum Msg {
     Checked { generation: u64, index: u64, changes: Option<u64>, behind: Option<bool>, incomplete: bool = false },
@@ -23,6 +23,7 @@ struct Browser {
     visible: Vec<u64> = [],
     cursor: u64 = 0,
     mode: Mode = .Browse,
+    accepted: bool = false,
     query: str = "",
     origin: str = "",
     note: str = "",
@@ -38,28 +39,11 @@ fn Browser.selected_path(b: Browser) -> str {
     if b.visible.is_empty() { "" } else { b.trees[b.visible[b.cursor]].path.clone() }
 }
 
-fn matches_all(terms: Vec<str>, text: str) -> bool {
-    let lower = std.text.lower(text)
-    for term in terms {
-        if !term.is_empty() && !lower.contains(term) { return false }
-    }
-    true
-}
-
 fn filter(mut b: Browser, preferred: str) {
-    let terms = std.text.lower(b.query).split(" ")
-    b.visible.clear()
+    b.visible = matching_rows(b.trees, b.home, b.query, if b.review.active { .Linked } else { .Browse })
     b.cursor = 0
-    for i in 0..b.trees.len() {
-        let t = b.trees[i]
-        if b.review.active && t.primary() { continue }
-        if !b.query.is_empty() {
-            let owner = t.owner()
-            let tag = if owner.is_empty() { "" } else { "@$owner" }
-            if !matches_all(terms, "${t.name()} ${t.label()} ${t.path} ${short_path(b.home, t.path)} $tag") { continue }
-        }
-        if t.path == preferred { b.cursor = b.visible.len() }
-        b.visible.push(i)
+    for i in 0..b.visible.len() {
+        if b.trees[b.visible[i]].path == preferred { b.cursor = i; break }
     }
 }
 
@@ -193,7 +177,7 @@ fn browse_key(mut b: Browser, code: u32) -> tui.Action needs { std.sys.Process, 
 
 // Paste is text only. Never dispatch it as shortcuts or confirmation keys.
 fn input_text(mut b: Browser, text: str, clear: bool) -> tui.Action {
-    if b.mode is .Search {
+    if b.mode is .Search || b.mode is .Pick {
         let path = b.selected_path()
         if clear { b.query = "" }
         b.query.push(text)
@@ -292,7 +276,15 @@ fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action needs { std.sys.Proc
         } else { let _ = edit_text(mut b.branch, code) }
         return .Redraw
     }
-    if b.mode is .Search {
+    if b.mode is .Search || b.mode is .Pick {
+        if b.mode is .Pick {
+            if code == terminal.KEY_ESCAPE { return .Quit }
+            if code == terminal.KEY_ENTER {
+                if b.visible.is_empty() { return .None }
+                b.accepted = true
+                return .Quit
+            }
+        }
         if code == terminal.KEY_ENTER { b.mode = .Browse; return .Redraw }
         if code == terminal.KEY_ESCAPE {
             b.mode = .Browse
