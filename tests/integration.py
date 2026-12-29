@@ -140,6 +140,20 @@ class VeinCLI(unittest.TestCase):
         data = self.vein("ensure", "topic", status=3, error="partial")
         self.assertEqual((data["action"], data["setup"]), ("reuse", "checkout_failed"))
 
+    def test_an_interrupted_copy_cannot_turn_into_a_silent_success(self):
+        self.install_helper("""
+            target="$T3CODE_WORKTREE_PATH/.local"
+            [ ! -e "$target" ] || exit 0
+            echo incomplete > "$target"
+            exit 1
+        """)
+        first = self.vein("ensure", "topic", status=3, error="partial")
+        retry = self.vein("ensure", "topic", status=3, error="partial")
+        self.assertEqual(retry["setup"], "interrupted")
+        repair = self.vein("setup", first["path"], status=3, error="partial")
+        self.assertEqual(repair["setup"], "interrupted")
+        self.assertEqual((Path(first["path"]) / ".local").read_text(), "incomplete\n")
+
     def test_repository_context_from_a_nested_directory(self):
         task = self.vein("ensure", "work", "--owner", "issue")
         subdir = Path(task["path"]) / "src/features"

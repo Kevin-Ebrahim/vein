@@ -1,7 +1,7 @@
 namespace vein
 
 @derive(Copy)
-enum Setup { NotRun, NotConfigured, Ready, Pending, Failed, CheckoutFailed }
+enum Setup { NotRun, NotConfigured, Ready, Pending, Failed, Interrupted, CheckoutFailed }
 
 fn Setup.label(s: Setup) -> str {
     match s {
@@ -10,6 +10,7 @@ fn Setup.label(s: Setup) -> str {
         .Ready => "ready",
         .Pending => "pending",
         .Failed => "failed",
+        .Interrupted => "interrupted",
         .CheckoutFailed => "checkout_failed",
     }
 }
@@ -18,6 +19,8 @@ fn Setup.issue(s: Setup, path: str) -> Option<Problem> {
     match s {
         .CheckoutFailed => .Some(Problem { code: "partial", message: "Checkout did not finish cleanly or changed during setup",
             path: path.clone(), hint: "Review Git status, worktree locks and checkout hooks before using it." }),
+        .Interrupted => .Some(Problem { code: "partial", message: "An interrupted setup may have left incomplete local files",
+            path: path.clone(), hint: "Inspect ignored destinations and preserve local overrides. After checking them, clear the empty vein-setup-pending marker in this checkout’s Git directory and retry setup." }),
         .Failed | .Pending => .Some(Problem { code: "partial", message: "Worktree exists but local setup needs attention",
             path: path.clone(), hint: "Check .worktreeinclude and t3-worktree-include, then run vein setup PATH with the same owner." }),
         .NotRun | .Ready | .NotConfigured => .None,
@@ -29,6 +32,19 @@ fn Setup.issue(s: Setup, path: str) -> Option<Problem> {
 fn include_files(repo: str, path: str, preview: bool) -> Setup needs { std.sys.Process, std.sys.Fs } {
     let .Ok(configured) = try std.sys.Fs.exists(std.path.join(repo, ".worktreeinclude")) else { return .Failed }
     if !configured { return .NotConfigured }
+    // A failed copy may leave an ignored file that the helper would quietly
+    // skip on retry. The empty marker contains no names or environment data.
+    let .Ok(admin) = try git_path(path, "--absolute-git-dir") else { return .Failed }
+    let marker = std.path.join(admin, "vein-setup-pending")
+    if std.sys.Fs.exists(marker) ?? true {
+        let .Ok(stat) = try std.sys.Fs.lstat(marker) else { return .Interrupted }
+        if !(stat.kind is .File) || stat.len != 0 { return .Interrupted }
+        let .Some(files) = local_files(path) else { return .Interrupted }
+        if !files.ignored.is_empty() { return .Interrupted }
+    } else if !preview {
+        let .Ok(fd) = try std.sys.Fs.open(marker, .CreateNew) else { return .Failed }
+        std.sys.Fs.close_quiet(move fd)
+    }
     // Keep a kernel lock in the helper's process even if the Vein parent dies.
     let cmd = std.sys.command("flock")
     std.sys.arg(mut cmd, "--nonblock")
@@ -42,6 +58,7 @@ fn include_files(repo: str, path: str, preview: bool) -> Setup needs { std.sys.P
     let .Ok(out) = try std.sys.Process.run_status(cmd) else { return .Failed }
     if !ok(out) || out.stdout.contains("Skipping") { return .Failed }
     if preview && !out.stdout.is_empty() { return .Pending }
+    if !preview && (try std.sys.Fs.remove(marker)).is_err() { return .Interrupted }
     .Ready
 }
 
