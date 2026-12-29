@@ -4,13 +4,15 @@ namespace vein
 enum Mode { Browse, Search, New, Existing, Details, Overlap, Confirm, Help }
 
 @derive(Copy)
-enum Msg { Redraw }
+enum Msg { Checked { generation: u64, index: u64, changes: Option<u64>, behind: bool, incomplete: bool = false } }
 
 struct Browser {
     root: str,
     home: str = "",
     trees: Vec<Tree>,
     failures: u64 = 0,
+    generation: u64 = 0,
+    pending: Set<u64> = Set.new(),
     visible: Vec<u64> = [],
     cursor: u64 = 0,
     mode: Mode = .Browse,
@@ -65,7 +67,8 @@ fn edit_text(mut s: str, code: u32) -> bool {
 }
 
 fn reload(mut b: Browser, selected: str) needs { std.sys.Process, std.sys.Fs } {
-    let result = inventory(b.root)
+    b.generation += 1
+    let result = inventory(b.root, true)
     b.failures = result.failures.len()
     b.trees = move result.trees
     filter(mut b, selected)
@@ -146,6 +149,7 @@ fn browse_key(mut b: Browser, code: u32) -> tui.Action needs { std.sys.Process, 
         b.picker = branch_picker(move names)
         b.mode = .Existing
     } else if code == ' ' {
+        let _ = b.pending.remove(b.visible[b.cursor])
         b.details = inspect(mut b.trees[b.visible[b.cursor]])
         b.mode = .Details
     } else if code == 'o' {
@@ -154,7 +158,7 @@ fn browse_key(mut b: Browser, code: u32) -> tui.Action needs { std.sys.Process, 
     } else if code == 's' { b.note = "Disk usage  ${disk_usage(b.trees[b.visible[b.cursor]].path)}" }
     else if code == 'd' {
         let t = b.trees[b.visible[b.cursor]]
-        b.note = removal_block(t)
+        if !b.pending.contains(b.visible[b.cursor]) { b.note = removal_block(t) }
         if !b.note.is_empty() { return .Redraw }
         b.receipt = plan_removal(t) catch {
             err => { b.note = err.message.clone(); return .Redraw },
@@ -251,7 +255,7 @@ fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action needs { std.sys.Proc
     browse_key(mut b, code)
 }
 
-fn browse(mut b: Browser) -> i32 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+fn browse(mut b: Browser) -> i32 needs { std.tasks.Tasks, terminal.TermWakeSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
     let config = tui.RunConfig { title: "Vein", mouse: false }
     let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     rt.set_ground_follow(true)
@@ -259,10 +263,25 @@ fn browse(mut b: Browser) -> i32 needs { std.sys.Env, std.sys.Process, std.sys.F
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Msg>(16)
     defer std.sync.Channel.release(inbox)
-    tui.run(
-        mut rt, mut b, config, wake, inbox,
-        { mut s, mut v => draw(s, mut v) },
-        { _, move _msg => .Redraw },
-        { mut s, ev, _ => handle(mut s, ev) },
-    )
+    let requests = std.sync.Channel.new<ScanRequest>(1)
+    defer std.sync.Channel.release(requests)
+    enqueue_scan(mut b, requests)
+    let waker = wake.waker()
+    let status = 0i32
+    scope {
+        let worker = fork { watch_scans(requests, inbox, waker) }
+        status = tui.run(
+            mut rt, mut b, config, wake, inbox,
+            { mut s, mut v => draw(s, mut v) },
+            { mut s, move msg => apply_update(mut s, msg) },
+            { mut s, ev, _ =>
+                let generation = s.generation
+                let action = handle(mut s, ev)
+                if generation != s.generation { enqueue_scan(mut s, requests) }
+                action
+            },
+        )
+        std.tasks.Task.cancel(move worker)
+    }
+    status
 }

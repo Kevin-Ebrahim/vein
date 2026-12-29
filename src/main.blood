@@ -20,7 +20,7 @@ fn launch(dir: str, app: str) -> u8 needs { std.sys.Env, std.sys.Process } fails
     if result is .Code(code) { code } else { 1 }
 }
 
-fn run() -> u8 needs { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn run() -> u8 needs { std.tasks.Tasks, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
     let home = std.sys.Env.var("HOME") ?? "."
     let list = (args.get_cloned(0) ?? "") == "list"
@@ -38,8 +38,9 @@ fn run() -> u8 needs { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, termin
         std.sys.Stdio.eprintln("Unset Git directory, worktree or index overrides before using Vein")
         return 1
     }
-    let result = inventory(root)
-    if list || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+    let plain = list || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1)
+    let result = inventory(root, !plain)
+    if plain {
         for t in result.trees {
             std.sys.Stdio.write_out(display("${t.name()}  ${t.label()}  ${t.summary()}  ${t.path}"))?
             std.sys.Stdio.write_out("\n")?
@@ -54,7 +55,7 @@ fn run() -> u8 needs { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, termin
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    provide { std.tasks.PoolTasks, terminal.TermWakeSys, std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
         run()?
     }
 }

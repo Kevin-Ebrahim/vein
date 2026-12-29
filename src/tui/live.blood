@@ -1,0 +1,75 @@
+namespace vein
+
+struct ScanRequest {
+    generation: u64,
+    rows: Vec<Tree>,
+}
+
+fn enqueue_scan(mut b: Browser, requests: std.sync.Channel<ScanRequest>) {
+    b.pending = Set.new()
+    for i in 0..b.trees.len() {
+        if !b.trees[i].missing { let _ = b.pending.insert(i) }
+    }
+    // Only the latest snapshot matters. The UI is the sole producer.
+    let _ = requests.try_recv()
+    let _ = requests.try_send(ScanRequest { generation: b.generation, rows: b.trees.clone() })
+}
+
+fn watch_scans(requests: std.sync.Channel<ScanRequest>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.tasks.Tasks, std.sys.Process, terminal.TermWakeSys } {
+    let current: Option<ScanRequest> = try requests.recv()
+    while current is .Some(request) {
+        let next: Option<ScanRequest> = .None
+        scope {
+            let worker = fork { refresh_rows(request, inbox, waker) }
+            next = try requests.recv()
+            std.tasks.Task.cancel(move worker)
+        }
+        current = move next
+    }
+}
+
+fn checked_output(cmd: std.sys.Command) -> Option<std.sys.Output> needs { std.sys.Process } {
+    if std.tasks.scope_cancelled() { return .None }
+    let .Ok(child) = try std.sys.spawn_io(cmd, .{
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    }) else { return .None }
+    if (try child.wait_within(10_000_000_000)) is .Ok(.Some(_)) {
+        let done: Option<std.sys.Output> = try std.sys.IoChild.close(move child)
+        return done
+    }
+    std.sys.IoChild.abort(move child)
+    .None
+}
+
+fn refresh_rows(request: ScanRequest, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.tasks.Tasks, std.sys.Process, terminal.TermWakeSys } {
+    std.tasks.for_n_unordered(request.rows.len(), 4) { i =>
+        let t = request.rows[i]
+        if t.missing { return }
+        let primary = i
+        while primary > 0 && request.rows[primary-1].repo == t.repo { primary -= 1 }
+        let changes: Option<u64> = .None
+        let behind = false
+        if checked_output(status_probe(t.path)) is .Some(output) {
+            if ok(output) { changes = count_changes(output.stdout) }
+        }
+        let incomplete = changes.is_none()
+        if ancestry(t, request.rows[primary]) is .Some(check) {
+            if checked_output(check) is .Some(output) {
+                behind = ok(output)
+                if !behind && output.status != .Code(1) { incomplete = true }
+            } else { incomplete = true }
+        }
+        let _ = inbox.send(.Checked { generation: request.generation, index: i, changes, behind, incomplete })
+        let _ = waker.wake()
+    }
+}
+
+fn apply_update(mut b: Browser, msg: Msg) -> tui.Action {
+    let .Checked { generation, index, changes, behind, incomplete } = msg
+    // Refresh, mutation or details may have superseded a pending startup check.
+    if generation != b.generation || !b.pending.remove(index) { return .None }
+    if incomplete { b.failures += 1 }
+    b.trees[index].changes = changes
+    b.trees[index].behind = behind
+    .Redraw
+}

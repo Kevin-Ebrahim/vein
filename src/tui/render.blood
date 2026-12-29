@@ -117,9 +117,10 @@ fn draw_list(b: Browser, p: Ink, compact: bool, room: u64, mut v: tui.View<Msg>)
             let last = i + 1 == count || b.trees[b.visible[i+1]].repo != t.repo
             let bg = if selected { p.focus } else { ui.tokens.PackedColor.default() }
             let fg = if selected { p.accent } else { ui.tokens.PackedColor.default() }
-            let warn = t.missing || t.changes != .Some(0) || t.locked()
+            let pending = b.pending.contains(b.visible[i])
+            let warn = !pending && (t.missing || t.changes != .Some(0) || t.locked())
             let owner = t.owner()
-            let status = row_status(t, narrow, wide)
+            let status = if pending && (wide || !t.locked()) { "checking…" } else { row_status(t, narrow, wide) }
             v.row(.{ width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
                 cursor_mark(mut v, p, selected)
                 if repo_width > 0 {
