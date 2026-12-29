@@ -1,0 +1,35 @@
+namespace vein
+
+// Git can unlink files through a bind mount before failing to remove the mount
+// point. Device numbers cannot distinguish a bind mount on the same filesystem.
+fn check_mounts(path: str) needs { std.sys.Fs } fails { Problem } {
+    let table = std.sys.Fs.read_text("/proc/self/mountinfo") ?? ""
+    let .Some(mounted) = mount_in_checkout(path, table) else {
+        fail Problem { code: "unknown", message: "Cannot verify checkout mounts", path: path.clone(),
+            hint: "Check access to /proc/self/mountinfo and retry." }
+    }
+    if mounted {
+        fail Problem { code: "mounted", message: "Checkout contains a mount point", path: path.clone(),
+            hint: "Review mounts at or below the checkout and unmount them before removal." }
+    }
+}
+
+fn mount_in_checkout(path: str, table: str) -> Option<bool> {
+    if !table.ends_with("\n") { return .None }
+    // Match the kernel's escaped spelling of field five. Field four is the
+    // mounted filesystem's root, which can name an unrelated checkout.
+    let root = path.replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011").replace("\n", "\\012")
+    let prefix = "$root/"
+    for line in table.lines() {
+        let start: u64 = 0
+        for _ in 0..4 {
+            let .Ok(space) = try line.find_from(" ", start) else { return .None }
+            start = space + 1
+        }
+        let .Ok(end) = try line.find_from(" ", start) else { return .None }
+        let mount = line[start..end]
+        if !mount.starts_with("/") { return .None }
+        if mount == root || mount.starts_with(prefix) { return .Some(true) }
+    }
+    .Some(false)
+}

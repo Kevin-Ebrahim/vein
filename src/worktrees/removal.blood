@@ -98,6 +98,7 @@ fn removal_receipt(t: Tree, ignored: bool) -> str needs { std.sys.Process, std.s
     removable(t)?
     if ignored { fail Problem { code: "ignored", message: "Ignored files present", hint: "Run vein inspect PATH --json to review ignored paths before removal.", path: t.path.clone() } }
     let link = linked_metadata(t)?
+    check_mounts(t.path)?
     check_index(t)?
     check_activity(t.path)?
     let key = "${t.repo}\0${t.path}\0${t.branch}\0${t.head}\0${link.dev}:${link.inode}:${link.changed.ns}"
