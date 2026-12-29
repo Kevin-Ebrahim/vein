@@ -91,3 +91,20 @@ test "removal detects nested Git history and unindexed case twins hidden by stat
         assert ok(git(sub, ["show-ref", "--verify", "refs/heads/private"])?)
     }
 }
+
+test "only clean attached linked checkouts can enter confirmation" {
+    let t = Tree { repo: "/main", path: "/main", changes: .Some(0), branch: "main" }
+    assert !removal_block(t).is_empty()
+    t.path = "/other"
+    assert !removal_block(t).is_empty()
+    t.head = "abc"
+    assert removal_block(t).is_empty()
+    t.lock = .Some("")
+    assert !removal_block(t).is_empty()
+    t.lock = .None
+    t.changes = .None
+    assert !removal_block(t).is_empty()
+    t.changes = .Some(0)
+    t.branch = ""
+    assert !removal_block(t).is_empty()
+}

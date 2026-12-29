@@ -225,17 +225,6 @@ fn scan(root: str) -> Vec<Tree> needs { std.sys.Process, std.sys.Fs } {
     inventory(root).trees
 }
 
-test "porcelain keeps paths intact and recognises detached, locked and stale entries" {
-    let data = "worktree /dev/my repo\0HEAD abc\0branch refs/heads/main\0\0worktree /two\nlines \0HEAD def\0detached\0locked reason\0\0worktree /old\0prunable gone\0\0"
-    let ts = parse_trees(data)
-    assert ts.len() == 3
-    assert ts[0].branch == "main"
-    assert ts[1].repo == "/dev/my repo"
-    assert ts[1].path == "/two\nlines "
-    assert ts[1].lock == .Some("reason") && ts[1].label() == "detached"
-    assert ts[2].missing
-}
-
 // These override the checkout chosen by the child's working directory.
 fn redirected_git() -> bool needs { std.sys.Env } {
     for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] {

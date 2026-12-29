@@ -14,33 +14,6 @@ fn Details.add(mut d: Details, label: str, value: str) {
     d.lines.push(DetailLine { label: label.clone(), value: value.clone() })
 }
 
-fn latest_commit(t: Tree) -> str needs { std.sys.Process } {
-    if t.unborn() { return "No commits yet" }
-    let .Ok(out) = try git(t.repo, ["log", "-1", "--no-show-signature", "--format=%h · %cs · %s", t.head.clone(), "--"]) else { return "unavailable" }
-    if !ok(out) { return "unavailable" }
-    out.stdout.trim()
-}
-
-fn comparison(t: Tree, primary: Tree) -> str needs { std.sys.Process } {
-    if t.path == t.repo { return "This checkout" }
-    if primary.path != t.repo || primary.head.is_empty() || t.head.is_empty() { return "unavailable" }
-    let .Ok(out) = try git(t.repo, ["rev-list", "--left-right", "--count", "${t.head}...${primary.head}", "--"]) else { return "unavailable" }
-    let counts = out.stdout.trim().split("\t")
-    if !ok(out) || counts.len() != 2 { return "unavailable" }
-    "${primary.label()} · ${counts[0]} ahead · ${counts[1]} behind"
-}
-
-fn tracking(t: Tree) -> str needs { std.sys.Process } {
-    if t.branch.is_empty() { return "Detached HEAD" }
-    let .Ok(out) = try git(t.repo, ["for-each-ref", "--format=%(upstream:short)%00%(upstream:track,nobracket)",
-        "refs/heads/${t.branch}"]) else { return "unavailable" }
-    if !ok(out) { return "unavailable" }
-    let fields = out.stdout.trim().split("\0")
-    if fields.is_empty() || fields[0].is_empty() { return "Not configured" }
-    let state = if fields.len() < 2 || fields[1].is_empty() { "up to date" } else { fields[1].clone() }
-    "${fields[0]} · $state"
-}
-
 fn inspect_files(mut d: Details, mut t: Tree) needs { std.sys.Process, std.sys.Fs } {
     let .Some(files) = local_files(t.path) else {
         d.add("Removal", removal_block(t))

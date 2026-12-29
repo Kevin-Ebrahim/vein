@@ -57,35 +57,3 @@ fn create_tree(t: Tree, branch: str, path: str, source: BranchSource = .New) -> 
     if !ok(out) { return git_error(out) }
     ""
 }
-
-fn disk_usage(path: str) -> str needs { std.sys.Process } {
-    let cmd = std.sys.command("du")
-    std.sys.arg(mut cmd, "-sh")
-    std.sys.arg(mut cmd, "--")
-    std.sys.arg(mut cmd, path)
-    if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
-        if ok(out) && !out.stdout.is_empty() { return out.stdout.split("\t")[0].clone() }
-    }
-    "unavailable"
-}
-
-test "worktree names use the local layout" {
-    assert destination("/home/dev", "sample", "fix/42/sidebar") == "/home/dev/Dev/worktrees/sample/fix-42-sidebar"
-}
-
-test "only clean attached linked checkouts can enter confirmation" {
-    let t = Tree { repo: "/main", path: "/main", changes: .Some(0), branch: "main" }
-    assert !removal_block(t).is_empty()
-    t.path = "/other"
-    assert !removal_block(t).is_empty()
-    t.head = "abc"
-    assert removal_block(t).is_empty()
-    t.lock = .Some("")
-    assert !removal_block(t).is_empty()
-    t.lock = .None
-    t.changes = .None
-    assert !removal_block(t).is_empty()
-    t.changes = .Some(0)
-    t.branch = ""
-    assert !removal_block(t).is_empty()
-}

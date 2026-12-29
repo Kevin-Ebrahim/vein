@@ -44,8 +44,12 @@ New branches such as `feat/search` go under `~/Dev/worktrees/<repo>/feat-search`
 
 Removal keeps the branch. Vein refuses primary, locked, detached, missing and dirty checkouts. After confirmation it checks the registration, branch and commit again, checks for ignored and untracked files, then asks Git to remove the checkout without force. A checkout marked clean can still contain ignored files and be protected.
 
-## Explore the Blood code
+## Code guide
 
-Start with `parse_trees` in `inventory.blood`. It turns Git's NUL-delimited records into rows without touching the filesystem. Compare it with `scan`, whose typed effects declare filesystem and process access. The keyboard handler in `browser.blood` opens the branch picker in `branches.blood` and the inspector in `details.blood`. Worktree creation and removal live in `actions.blood`, and terminal setup and launching in `main.blood`.
+Vein is one Blood package. Start at [src/main.blood](src/main.blood) to see how it selects a terminal or plain output.
 
-Run `blood test` for parser, filtering, rendering and worktree tests. The end-to-end tests create temporary Git repositories. Run `blood check` and `blood lint` to check the whole package.
+- [src/worktrees](src/worktrees) reads Git state and owns checkout operations. Follow `parse_trees` in [inventory.blood](src/worktrees/inventory.blood) from NUL-delimited records to rows. Compare it with `inventory`, which declares filesystem and process effects.
+- [src/tui](src/tui) handles keyboard input and renders the browser, branch picker and details.
+- [tests](tests) exercises the workflows using disposable repositories and Blood’s terminal test harness.
+
+Run `blood check`, `blood test` and `blood lint` from the repository root.

@@ -49,3 +49,14 @@ test "a stale status path stays unknown without suppressing other checkouts" {
         assert report.trees[0].changes.is_none() && report.trees[1].changes == .Some(0)
     }
 }
+
+test "porcelain keeps paths intact and recognises detached, locked and stale entries" {
+    let data = "worktree /dev/my repo\0HEAD abc\0branch refs/heads/main\0\0worktree /two\nlines \0HEAD def\0detached\0locked reason\0\0worktree /old\0prunable gone\0\0"
+    let ts = parse_trees(data)
+    assert ts.len() == 3
+    assert ts[0].branch == "main"
+    assert ts[1].repo == "/dev/my repo"
+    assert ts[1].path == "/two\nlines "
+    assert ts[1].lock == .Some("reason") && ts[1].label() == "detached"
+    assert ts[2].missing
+}

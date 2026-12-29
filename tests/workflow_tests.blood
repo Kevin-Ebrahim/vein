@@ -1,23 +1,5 @@
 namespace vein
 
-fn init_repo(repo: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    std.sys.Fs.create_dir(repo)?
-    assert ok(git(repo, ["init", "-b", "main"])?)
-    std.sys.write_text(std.path.join(repo, ".gitignore"), ".env\n")?
-    assert ok(git(repo, ["add", ".gitignore"])?)
-    assert ok(git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-        "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "-m", "initial"])?)
-}
-
-fn advance(repo: str) needs { std.sys.Process } fails { std.sys.IoError } {
-    assert ok(git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-        "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "--allow-empty", "-m", "unrelated"])?)
-}
-
-fn press(mut b: Browser, code: u32) needs { std.sys.Process, std.sys.Fs } {
-    let _ = handle(mut b, .Key { code: code, kind: terminal.KEY_PRESS, mods: 0 })
-}
-
 test "advancing the primary checkout makes an untouched branch behind" {
     provide { std.sys.Host } {
         assert !redirected_git()
@@ -121,4 +103,8 @@ test "details compare the selected branch and explain ignored files without losi
         app.draw { mut v => draw(b, mut v) }
         assert app.contains("1 changed · behind")
     }
+}
+
+test "worktree names use the local layout" {
+    assert destination("/home/dev", "sample", "fix/42/sidebar") == "/home/dev/Dev/worktrees/sample/fix-42-sidebar"
 }
