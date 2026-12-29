@@ -59,12 +59,13 @@ fn run() -> u8 needs { PickerFd, std.tasks.Tasks, terminal.TermWakeSys, std.os.L
     }
     validate_args(o, op, operands) catch { err => return write_reply(rejected(op, json, err))? }
     let picking = op == "pick"
-    let root = if picking { o.root(home, []) } else { o.root(home, operands) }
+    let query = if picking { std.text.join(operands, " ") } else { "" }
+    let root_args: Vec<str> = if picking { [] } else { move operands }
+    let root = o.root(home, root_args) catch { err => return write_reply(rejected(op, json, err))? }
     if !(std.sys.Fs.exists(root) ?? false) {
         return write_reply(rejected(op, json, Problem { code: "not_found", message: "No such directory", path: root.clone() }))?
     }
     let result = inventory(root, true)
-    let query = if picking { std.text.join(operands, " ") } else { "" }
     if picking && (o.json || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) || result.trees.is_empty()) {
         let answer = try {
             let row = unique_pick(result, home, query)?
@@ -74,7 +75,7 @@ fn run() -> u8 needs { PickerFd, std.tasks.Tasks, terminal.TermWakeSys, std.os.L
     }
     let b = Browser { root: move root, home: move home, failures: result.failures.len(), trees: move result.trees }
     if picking { b.query = move query; b.mode = .Pick }
-    let explicit_root = if o.repo.is_some() || (!picking && !operands.is_empty()) { std.sys.Fs.resolve(b.root) ?? "" } else { "" }
+    let explicit_root = if o.repo.is_some() || !root_args.is_empty() { std.sys.Fs.resolve(b.root) ?? "" } else { "" }
     focus_startup(mut b, explicit_root, std.sys.Fs.resolve(".") ?? "")
     if picking {
         if choose(mut b) != 0 { std.sys.Stdio.eprintln("vein: Cannot open picker terminal"); return 1 }

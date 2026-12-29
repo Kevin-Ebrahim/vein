@@ -110,6 +110,15 @@ class VeinCLI(unittest.TestCase):
         data = self.vein("ensure", "topic", status=3, error="partial")
         self.assertEqual((data["action"], data["setup"]), ("reuse", "checkout_failed"))
 
+    def test_repository_context_from_a_nested_directory(self):
+        task = self.vein("ensure", "work", "--owner", "issue")
+        subdir = Path(task["path"]) / "src/features"
+        subdir.mkdir(parents=True)
+        self.assertEqual(self.vein("pick", "-C", subdir, "@issue")["path"], task["path"])
+        self.assertEqual(len(self.vein("list", "-C", subdir, "--fast")["worktrees"]), 2)
+        self.assertEqual(len(self.vein("review", "-C", subdir)["worktrees"]), 1)
+        self.assertEqual(self.vein("list", subdir)["worktrees"], [])
+
     def test_automation_never_resumes_a_different_owner_by_prefix(self):
         first = self.vein("ensure", "one", "--owner", "job-1")
         self.vein("ensure", "two", "--owner", "job-10")

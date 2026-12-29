@@ -60,7 +60,18 @@ fn validate_args(o: Options, op: str, operands: Vec<str>) fails { Problem } {
     if o.owner == .Some("") || o.base == .Some("") || o.repo == .Some("") || o.confirm == .Some("") || operands.contains("") { fail usage("Empty arguments are not allowed") }
 }
 
-fn Options.root(o: Options, home: str, operands: Vec<str>) -> str {
-    if !operands.is_empty() { return o.target(operands[0]) }
-    o.repo.clone() ?? std.path.join(home, "Dev")
+// An explicit search root stays literal. A working directory (-C or .)
+// inside a checkout should find the same peers as inspect and ensure.
+fn Options.root(o: Options, home: str, operands: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    if !operands.is_empty() && operands[0] != "." { return o.target(operands[0]) }
+    if operands.is_empty() && o.repo.is_none() { return std.path.join(home, "Dev") }
+    let dir = o.directory()
+    if std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false { return dir }
+    let t = checkout(dir) catch {
+        err => {
+            if err.code == "not_checkout" { return dir }
+            fail err
+        },
+    }
+    move t.path
 }

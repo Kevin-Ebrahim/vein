@@ -108,8 +108,8 @@ fn mutate(o: Options, op: str, path: str) -> Reply needs { std.sys.Process, std.
 fn command(o: Options, op: str, operands: Vec<str>, home: str) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process } fails { Problem } {
     validate_args(o, op, operands)?
     match op {
-        "list" => list_command(o, o.root(home, operands))?,
-        "review" => review_command(o, o.root(home, operands))?,
+        "list" => list_command(o, o.root(home, operands)?)?,
+        "review" => review_command(o, o.root(home, operands)?)?,
         "inspect" => inspect_command(o, o.target(operands.get_cloned(0) ?? "."))?,
         "ensure" => ensure_command(o, operands[0], home)?,
         "setup" => setup_command(o, o.target(operands[0]))?,
