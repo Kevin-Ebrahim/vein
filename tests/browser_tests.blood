@@ -58,7 +58,7 @@ test "overlap can jump from a filtered branch to a hidden peer" {
         init_repo(repo)?
         let path = temp.join("topic")?
         assert create_tree(scan(repo)[0], "feat/read", path).is_empty()
-        assert set_claim(read_trees(repo)[1], "issue-31", .Claim)?
+        assert set_claim(read_trees(repo)[1], "issue-31", .Claim)?.changed
         for dir in [repo.clone(), path.clone()] {
             std.sys.write_text(std.path.join(dir, "shared.txt"), "changed")?
         }

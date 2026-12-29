@@ -240,15 +240,17 @@ struct CheckoutInfo {
     detached: bool,
     locked: bool,
     owner: str,
+    reserved: Vec<str>,
     missing: bool,
     changes: Option<u64>,
     behind: Option<bool>,
 }
 
 fn info(t: Tree, compared: bool = false) -> CheckoutInfo {
+    let claim = t.claim()
     CheckoutInfo {
         repo: t.repo.clone(), path: t.path.clone(), branch: t.branch.clone(), head: t.head.clone(),
-        primary: t.primary(), detached: t.branch.is_empty(), locked: t.locked(), owner: t.owner(),
+        primary: t.primary(), detached: t.branch.is_empty(), locked: t.locked(), owner: move claim.owner, reserved: move claim.reserved,
         missing: t.missing, changes: t.changes,
         behind: if compared && !t.primary() && !t.branch.is_empty() && !t.missing { .Some(t.behind) } else { .None },
     }

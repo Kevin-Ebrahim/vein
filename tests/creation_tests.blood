@@ -22,7 +22,7 @@ test "ensure previews without writing, creates once, refuses competing owners an
         req.owner = "task-2"
         assert (try provision(t, req)) is .Err(e) && e.code == "claimed" && e.path == path
         let current = checkout(path)?
-        assert set_claim(current, "task-1", .Release)?
+        assert set_claim(current, "task-1", .Release)?.changed
         assert (try provision(t, req)) is .Err(e) && e.code == "unclaimed"
         remove_checked(current, plan_removal(current)?)?
         advance(repo)?

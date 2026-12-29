@@ -9,6 +9,7 @@ struct Workspace {
     path: str,
     head: str,
     owner: str,
+    reserved: Vec<str>,
     setup: str,
 }
 
@@ -16,17 +17,19 @@ fn ensure_command(o: Options, branch: str, home: str) -> Reply needs { std.sys.F
     let t = checkout(o.directory())?
     let req = Request {
         source: .Ensure, branch: branch.clone(), path: destination(home, t.name(), branch),
-        base: o.base.clone(), owner: o.owner.clone() ?? "",
+        base: o.base.clone(), owner: o.owner.clone() ?? "", reserve: o.reserve.clone(),
     }
     let plan = provision(t, req, o.dry_run)?
     let action = match plan.strategy { .Create => "create", .Attach => "attach", .Reuse => "reuse" }
     let data = Workspace {
         action: action.clone(), changed: !o.dry_run && !(plan.strategy is .Reuse), dry_run: o.dry_run,
-        branch: branch.clone(), path: plan.path.clone(), head: plan.head.clone(), owner: req.owner.clone(),
+        branch: branch.clone(), path: plan.path.clone(), head: plan.head.clone(), owner: plan.claim.owner.clone(), reserved: plan.claim.reserved.clone(),
         setup: plan.setup.label(),
     }
     let prefix = if o.dry_run { "Would " } else { "" }
     let text = "$prefix$action ${display(branch)} · ${display(plan.path)}\n"
+    let reserved = if o.dry_run { "Would reserve" } else { "Reserved" }
+    for p in data.reserved { text.push("  $reserved ${display(p)}\n") }
     response("ensure", o.json, move data, text, plan.setup.issue(plan.path))
 }
 

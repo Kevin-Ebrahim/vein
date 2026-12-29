@@ -1,5 +1,12 @@
 namespace vein
 
+@derive(std.Json)
+struct Conflict {
+    owner: str,
+    reserved: str = "",
+    requested: str = "",
+}
+
 // Callers branch on code. Messages and recovery advice may change without breaking scripts.
 @derive(std.Json)
 struct Problem {
@@ -7,6 +14,7 @@ struct Problem {
     message: str,
     hint: str = "",
     path: str = "",
+    conflict: Option<Conflict> = .None,
 }
 
 // Never treat lossy UTF-8, truncation or a timed out command as a successful read.
@@ -32,7 +40,11 @@ fn checkout_changed(path: str) -> Problem {
 }
 
 fn revalidate(t: Tree) -> Tree needs { std.sys.Process } fails { Problem } {
-    for row in read_trees(t.repo) {
+    registered_checkout(t, read_trees(t.repo))?
+}
+
+fn registered_checkout(t: Tree, trees: Vec<Tree>) -> Tree fails { Problem } {
+    for row in trees {
         if row.path == t.path && row.repo == t.repo && row.branch == t.branch && row.head == t.head {
             return row.clone()
         }

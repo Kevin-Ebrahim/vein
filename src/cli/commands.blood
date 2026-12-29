@@ -70,6 +70,7 @@ struct Mutation {
     branch: str,
     head: str,
     owner: str = "",
+    reserved: Vec<str> = [],
     confirm: str = "",
 }
 
@@ -89,10 +90,13 @@ fn mutate(o: Options, op: str, path: str) -> Reply needs { std.sys.Process, std.
         }
     } else {
         let .Some(owner) = o.owner else { fail usage("Expected --owner ID") }
-        data.changed = set_claim(t, owner, if op == "claim" { .Claim } else { .Release })?
-        if op == "claim" { data.owner = owner.clone() }
+        let update = set_claim(t, owner, if op == "claim" { .Claim } else { .Release }, o.reserve)?
+        data.changed = update.changed
+        data.owner = move update.claim.owner
+        data.reserved = move update.claim.reserved
         let state = if op == "claim" { "Claimed by @$owner" } else { "Released" }
         text = "$state · ${display(t.path)}\n"
+        for p in data.reserved { text.push("  Reserved ${display(p)}\n") }
     }
     response(op, o.json, move data, text)
 }

@@ -20,7 +20,7 @@ test "overlap checks planned literal paths, shared edits and provenance" {
         std.sys.write_text(std.path.join(peer, ".env"), "ignored")?
         std.sys.write_text(std.path.join(repo, ".env"), "ignored")?
         assert overlap(selected, []).hits.is_empty()
-        assert set_claim(checkout(peer)?, "worker-2", .Claim)?
+        assert set_claim(checkout(peer)?, "worker-2", .Claim)?.changed
         let plan = overlap(selected, ["./src/"])
         assert plan.skipped.is_empty() && plan.checked == 1 && plan.hits.len() == 2
         assert plan.hits[0].peer_owner == "worker-2"

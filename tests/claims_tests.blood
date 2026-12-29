@@ -10,15 +10,15 @@ test "claims survive a fresh scan and cannot release another owner or a manual l
         let path = temp.join("topic")?
         assert create_tree(scan(repo)[0], "topic", path).is_empty()
         let t = read_trees(repo)[1].clone()
-        assert set_claim(t, "job-7", .Claim)?
-        assert !set_claim(t, "job-7", .Claim)?
+        assert set_claim(t, "job-7", .Claim)?.changed
+        assert !set_claim(t, "job-7", .Claim)?.changed
         assert scan(repo)[1].owner() == "job-7"
         for action in [ClaimAction.Claim, ClaimAction.Release] {
             assert (try set_claim(t, "job-8", action)) is .Err(e) && e.code == "claimed"
         }
         assert (try plan_removal(t)) is .Err(e) && e.code == "claimed"
-        assert set_claim(t, "job-7", .Release)?
-        assert !set_claim(t, "job-7", .Release)?
+        assert set_claim(t, "job-7", .Release)?.changed
+        assert !set_claim(t, "job-7", .Release)?.changed
         assert ok(git(repo, ["worktree", "lock", "--reason", "external", path.clone()])?)
         assert (try set_claim(t, "job-7", .Release)) is .Err(e) && e.code == "locked"
         assert read_trees(repo)[1].lock == .Some("external")

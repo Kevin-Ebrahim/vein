@@ -55,6 +55,7 @@ fn detail_lines(t: Tree, data: Inspection) -> Details {
     d.add("Disk", format_size(data.disk_bytes))
     if data.removal_blocker is .Some(err) { d.add("Removal", err.message, true) }
     else { d.add("Removal", "No blockers found") }
+    for path in data.checkout.reserved { d.add("Reserved", path) }
     d.add("Changes", t.status())
     if data.files is .Some(files) {
         for entry in files.changed { d.add("", "${entry.xy} ${entry.path}") }

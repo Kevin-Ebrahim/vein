@@ -1,0 +1,61 @@
+namespace vein
+
+test "an agent sees a clean sibling's reserved paths before either side edits" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-reserve")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("project")?
+        init_repo(repo)?
+        let args: Vec<str> = ["ensure", "alpha", "--json", "-C", repo.clone(), "--owner", "ticket-6",
+            "--reserve", "./src/", "--reserve", "src/card", "--reserve", "test cases/界.txt"]
+        let a = cli.parse<Options>(args)?
+        assert a.reserve == ["./src/", "src/card", "test cases/界.txt"]
+        let first = std.json.decode<Envelope<Workspace>>(ensure_command(a, "alpha", temp.path())?.out)?
+        assert first.ok && first.data.reserved == ["src", "test cases/界.txt"]
+        let alpha = checkout(first.data.path)?
+        assert alpha.owner() == "ticket-6" && info(alpha).reserved == first.data.reserved
+        let retry = a.clone()
+        retry.reserve = []
+        let resumed = std.json.decode<Envelope<Workspace>>(ensure_command(retry, "alpha", temp.path())?.out)?
+        assert resumed.ok && !resumed.data.changed && resumed.data.reserved == first.data.reserved
+        retry.reserve = ["src"]
+        assert (try ensure_command(retry, "alpha", temp.path())) is .Err(e) && e.code == "reservation_mismatch"
+        let b = cli.parse<Options>(["ensure", "beta", "--json", "-C", repo.clone(), "--owner", "ticket-8",
+            "--reserve", "src/login"])?
+        for dry in [true, false] {
+            b.dry_run = dry
+            let .Err(err) = try ensure_command(b, "beta", temp.path()) else { assert false; return }
+            assert err.code == "reserved" && err.path == alpha.path
+            assert err.conflict is .Some(c) && c.owner == "ticket-6" && c.reserved == "src" && c.requested == "src/login"
+        }
+        assert read_trees(repo).len() == 2
+        b.reserve = ["src-old"]
+        let second = std.json.decode<Envelope<Workspace>>(ensure_command(b, "beta", temp.path())?.out)?
+        let beta = checkout(second.data.path)?
+        assert set_claim(beta, "ticket-8", .Release)?.changed
+        assert (try set_claim(beta, "ticket-8", .Claim, ["test cases"])) is .Err(e) && e.code == "reserved"
+        assert set_claim(alpha, "ticket-6", .Release)?.changed
+        assert set_claim(beta, "ticket-8", .Claim, ["test cases"])?.changed
+        assert !set_claim(beta, "ticket-8", .Claim, ["test cases/"])?.changed
+        assert set_claim(beta, "ticket-8", .Claim)?.claim.reserved == ["test cases"]
+    }
+}
+
+test "reservations round trip literal names and protect unfamiliar Git locks" {
+    let claim = make_claim("job/12", ["a/./b", "ab", "a", "tab\t\n", "hello \"there\"", ":(glob)*"])?
+    let t = Tree { repo: "/main", path: "/link", lock: .Some(claim.reason()) }
+    assert t.owner() == "job/12" && t.claim().reserved == claim.reserved
+    assert claim.reserved.len() == 5 && claim.reserved.contains("ab")
+    for bad in ["", ".", "./", "..", "a/../b", "/root", ".git", "dir/.git/index", "a\0b"] {
+        assert (try make_claim("agent", [bad.clone()])) is .Err(e) && e.code == "invalid_reservation"
+    }
+    for manual in ["vein:job ", "vein:job []", "vein:job [\"..\"]", "vein:job bad JSON", "vein:job [1]"] {
+        t.lock = .Some(manual.clone())
+        assert t.locked() && t.owner().is_empty()
+    }
+    for args in [["ensure", "x"], ["release", "x"], ["remove", "x"]] {
+        let o = cli.parse<Options>([args[0].clone(), "x", "--reserve", "src"])?
+        assert (try validate_args(o, args[0], ["x"])) is .Err(e) && e.code == "usage"
+    }
+}

@@ -14,6 +14,7 @@ struct Request {
     source: BranchSource = .New,
     base: Option<str> = .None,
     owner: str = "",
+    reserve: Vec<str> = [],
 }
 
 @derive(Copy)
@@ -24,6 +25,7 @@ struct Provision {
     path: str,
     head: str,
     setup: Setup = .NotRun,
+    claim: Claim = Claim {},
 }
 
 fn available_branches(repo: str) -> Option<Vec<str>> needs { std.sys.Process } {
@@ -86,7 +88,7 @@ priv fn branch_tip(repo: str, branch: str) -> Option<str> needs { std.sys.Proces
 }
 
 fn plan_add(t: Tree, req: Request) -> Provision needs { std.sys.Fs, std.sys.Process } fails { Problem } {
-    if !req.owner.is_empty() { check_owner(req.owner)? }
+    let claim = make_claim(req.owner, req.reserve)?
     let branch = req.branch
     if branch.is_empty() || branch.starts_with("-") || branch == "HEAD" || branch == "@" ||
         probe_text(t.repo, ["check-ref-format", "refs/heads/$branch"]).is_none() {
@@ -114,17 +116,18 @@ fn plan_add(t: Tree, req: Request) -> Provision needs { std.sys.Fs, std.sys.Proc
         }
         check_reuse(row, req.owner)?
         if row.head != head { fail checkout_changed(row.path) }
-        return Provision { strategy: .Reuse, path: row.path.clone(), head: move head }
+        return Provision { strategy: .Reuse, path: row.path.clone(), head: move head, claim: existing_claim(row, claim)? }
     }
     if tip.is_some() && req.source is .New {
         fail Problem { code: "branch_exists", message: "Branch exists. Press Esc then b to reopen it." }
     }
+    check_reservations(claim, trees)?
     if !req.path.starts_with("/") { fail Problem { code: "invalid_home", message: "HOME must be absolute" } }
     let .Ok(target) = try std.sys.Fs.resolve(req.path) else { fail already_exists(req.path) }
     if (std.sys.Fs.exists(req.path) ?? true) || trees.any({ row => row.path == target }) {
         fail already_exists(req.path)
     }
-    Provision { strategy: if tip.is_some() { .Attach } else { .Create }, path: move target, head: move head }
+    Provision { strategy: if tip.is_some() { .Attach } else { .Create }, path: move target, head: move head, claim: move claim }
 }
 
 fn provision(t: Tree, req: Request, preview: bool = false) -> Provision needs { std.sys.Process, std.sys.Fs } fails { Problem } {
@@ -140,7 +143,7 @@ fn provision(t: Tree, req: Request, preview: bool = false) -> Provision needs { 
     if !req.owner.is_empty() {
         args.push("--lock")
         args.push("--reason")
-        args.push("vein:${req.owner}")
+        args.push(plan.claim.reason())
     }
     if plan.strategy is .Create {
         args.push("-b")
@@ -161,7 +164,8 @@ fn provision(t: Tree, req: Request, preview: bool = false) -> Provision needs { 
     let complete = result is .Ok(out) && ok(out)
     for row in read_trees(t.repo) {
         if row.path != plan.path || row.branch != req.branch { continue }
-        if !complete || row.head != plan.head || row.owner() != req.owner || row.locked() != !req.owner.is_empty() {
+        let expected: Option<str> = if req.owner.is_empty() { .None } else { .Some(plan.claim.reason()) }
+        if !complete || row.head != plan.head || row.lock != expected {
             plan.setup = .CheckoutFailed
         } else {
             let _ = linked_metadata(row)?
