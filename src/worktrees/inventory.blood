@@ -199,23 +199,6 @@ fn run_queries(queries: Vec<std.sys.Command>) -> Vec<std.sys.BytesOutput> needs 
     std.sys.run_capture_batch(queries, 4) ?? []
 }
 
-fn status_probe(path: str) -> std.sys.Command {
-    probe(path, ["--git-dir=${path}/.git", "--work-tree=$path", "status",
-        "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal", "--ignore-submodules=none"])
-}
-
-fn change_count(out: std.sys.BytesOutput) -> Option<u64> {
-    if out.status != .Code(0) || out.truncated || out.timed_out { return .None }
-    count_changes(out.stdout.view_of())
-}
-
-fn count_changes(bytes: [u8]) -> Option<u64> {
-    if !bytes.is_empty() && bytes[bytes.len() - 1] != 0 { return .None }
-    let count = 0u64
-    for b in bytes { if b == 0 { count += 1 } }
-    .Some(count)
-}
-
 @derive(Copy)
 struct Checks {
     row: u64,

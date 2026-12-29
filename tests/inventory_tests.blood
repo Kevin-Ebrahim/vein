@@ -140,3 +140,26 @@ test "a bare repository has no primary checkout for ancestry" {
         assert result.data.worktrees[0].behind.is_none()
     }
 }
+
+test "a differently cased untracked file is visible to every status consumer" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-case")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("source")?
+        let path = temp.join("peer")?
+        init_repo(repo)?
+        std.sys.write_text(temp.join("source/first")?, "tracked")?
+        assert ok(git(repo, ["add", "first"])?)
+        advance(repo)?
+        let base = checkout(repo)?
+        assert create_tree(base, "feat/case", path).is_empty()
+        assert ok(git(repo, ["config", "core.ignoreCase", "true"])?)
+        std.sys.write_text(temp.join("peer/First")?, "untracked")?
+        let row = scan(repo)[1].clone()
+        assert row.changes == .Some(1)
+        let shared = overlap(base, ["First"])
+        assert shared.skipped.is_empty() && shared.hits.len() == 1 && shared.hits[0].path == "First"
+        assert review_row(row).removal_blocker is .Some(e) && e.code == "dirty"
+    }
+}

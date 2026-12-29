@@ -66,40 +66,6 @@ fn writer(repo: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Process } fa
     lock
 }
 
-@derive(std.Json)
-struct FileChange {
-    xy: str,
-    path: str,
-}
-
-@derive(std.Json)
-struct LocalFiles {
-    changed: Vec<FileChange> = [],
-    ignored: Vec<str> = [],
-}
-
-// Never trim names or split paths on whitespace. Without rename detection each
-// porcelain record carries exactly one path, including for newlines and tabs.
-fn local_files(path: str) -> Option<LocalFiles> needs { std.sys.Process } {
-    let data = probe_text(path, ["--git-dir=$path/.git", "--work-tree=$path",
-        "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
-        "-c", "core.ignoreCase=false", "-c", "core.trustctime=true", "-c", "core.checkStat=default",
-        "status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=none",
-        "--ignored", "--untracked-files=normal"])?
-    if !data.is_empty() && !data.ends_with("\0") { return .None }
-    let files = LocalFiles {}
-    for entry in data.split("\0") {
-        if entry.is_empty() { continue }
-        if entry.len() <= 3 || entry.byte(2) != 32 { return .None }
-        if entry.starts_with("!! ") {
-            files.ignored.push(entry[3..].clone())
-        } else {
-            files.changed.push(FileChange { xy: entry[..2].clone(), path: entry[3..].clone() })
-        }
-    }
-    .Some(move files)
-}
-
 fn checkout(dir: str, exact: bool = false) -> Tree needs { std.sys.Fs, std.sys.Process } fails { Problem } {
     let location = std.sys.Fs.resolve(dir) ?? ""
     let path = git_path(dir, "--show-toplevel")?

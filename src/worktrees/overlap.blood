@@ -48,10 +48,7 @@ fn path_output(dir: str, move args: Vec<str>, paths: Vec<str>) -> Option<str> ne
 }
 
 fn working_paths(t: Tree, paths: Vec<str>) -> Option<Set<str>> needs { std.sys.Process } {
-    // Pin .git so a missing checkout cannot silently fall back to an enclosing repository.
-    let .Some(data) = path_output(t.path, ["--literal-pathspecs", "--git-dir=${t.path}/.git",
-        "--work-tree=${t.path}", "status", "--porcelain=v1", "-z", "--no-renames",
-        "--ignore-submodules=none", "--untracked-files=all"], paths) else { return .None }
+    let data = path_output(t.path, status_args(t.path, .Overlap), paths)?
     let files: Set<str> = Set.new()
     for entry in data.split("\0") {
         if entry.is_empty() { continue }
