@@ -62,11 +62,11 @@ priv fn row_status(t: Tree, narrow: bool, show_owner: bool) -> str {
     let owner = t.owner()
     let status = t.status()
     if show_owner && !owner.is_empty() {
-        return if t.behind { "$status · behind" } else { status }
+        return if t.behind == .Some(true) { "$status · behind" } else { status }
     }
     if !narrow && owner.is_empty() { return t.summary() }
     if !t.locked() {
-        if t.behind && t.changes == .Some(0) { return "behind" }
+        if t.behind == .Some(true) && t.changes == .Some(0) { return "behind" }
         return status
     }
     let tag = if owner.is_empty() { "locked" } else { "@$owner" }

@@ -4,7 +4,7 @@ namespace vein
 enum Mode { Browse, Search, New, Existing, Details, Overlap, Confirm, Help }
 
 enum Msg {
-    Checked { generation: u64, index: u64, changes: Option<u64>, behind: bool, incomplete: bool = false },
+    Checked { generation: u64, index: u64, changes: Option<u64>, behind: Option<bool>, incomplete: bool = false },
     Reviewed { generation: u64, index: u64, row: ReviewRow },
     Read { id: u64, result: ReadResult },
 }

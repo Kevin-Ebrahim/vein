@@ -19,6 +19,7 @@ fn review_row(t: Tree) -> ReviewRow needs { std.sys.Process, std.sys.Fs } {
     let data = check_checkout(mut selected) catch {
         issue => {
             selected.changes = .None
+            selected.behind = .None
             return ReviewRow { checkout: info(selected), removal_blocker: .Some(move issue), unavailable: ["checkout"] }
         },
     }

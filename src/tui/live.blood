@@ -57,16 +57,18 @@ fn refresh_rows(request: ScanRequest, inbox: std.sync.Channel<Msg>, waker: termi
         let primary = i
         while primary > 0 && request.rows[primary-1].repo == t.repo { primary -= 1 }
         let changes: Option<u64> = .None
-        let behind = false
+        let behind: Option<bool> = .None
         if read_output(status_probe(t.path)) is .Some(output) {
             changes = change_count(output)
         }
         let incomplete = changes.is_none()
-        if ancestry(t, request.rows[primary]) is .Some(check) {
-            if read_output(check) is .Some(output) {
-                behind = output.status == .Code(0)
-                if !behind && output.status != .Code(1) { incomplete = true }
-            } else { incomplete = true }
+        match ancestry(t, request.rows[primary]) {
+            .Inapplicable => {},
+            .Equal => behind = .Some(false),
+            .Probe(check) => {
+                if read_output(check) is .Some(output) { behind = ancestry_result(output) }
+                if behind.is_none() { incomplete = true }
+            },
         }
         let _ = inbox.send(.Checked { generation: request.generation, index: i, changes, behind, incomplete })
         let _ = waker.wake()

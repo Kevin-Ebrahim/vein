@@ -115,6 +115,7 @@ fn plan_add(t: Tree, req: Request) -> Provision needs { std.sys.Fs, std.sys.Proc
                 hint: "Select that checkout or use another branch." }
         }
         check_reuse(row, req.owner)?
+        if row.unborn() { fail Problem { code: "unborn", message: "Existing checkout has no commit yet", path: row.path.clone() } }
         if row.head != head { fail checkout_changed(row.path) }
         return Provision { strategy: .Reuse, path: row.path.clone(), head: move head, claim: existing_claim(row, claim)? }
     }

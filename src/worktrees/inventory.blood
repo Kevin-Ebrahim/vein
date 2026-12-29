@@ -8,7 +8,7 @@ struct Tree {
     lock: Option<str> = .None,
     missing: bool = false,
     changes: Option<u64> = .None,
-    behind: bool = false,
+    behind: Option<bool> = .None,
 }
 
 fn Tree.name(t: Tree) -> str {
@@ -38,7 +38,7 @@ fn Tree.label(t: Tree) -> str {
 
 fn Tree.summary(t: Tree) -> str {
     if t.missing { return "missing" }
-    let suffix = if t.locked() { " · locked" } else if t.behind { " · behind" } else { "" }
+    let suffix = if t.locked() { " · locked" } else if t.behind == .Some(true) { " · behind" } else { "" }
     "${t.status()}$suffix"
 }
 
@@ -180,9 +180,27 @@ fn discover(root: str, depth: u64, mut dirs: Vec<str>, mut failures: Vec<str>) n
     }
 }
 
-fn ancestry(t: Tree, primary: Tree) -> Option<std.sys.Command> {
-    if t.primary() || primary.path != t.repo || t.branch.is_empty() || primary.head.is_empty() || t.head == primary.head { return .None }
-    .Some(probe(t.repo, ["merge-base", "--is-ancestor", t.head.clone(), primary.head.clone()]))
+fn can_compare_primary(t: Tree, primary: Tree) -> bool {
+    !t.primary() && primary.path == t.repo && !t.unborn() && !primary.unborn()
+}
+
+// Equal commits give a definite answer without a subprocess. An unborn
+// branch or bare repository has no pair of commits to compare.
+enum Ancestry { Inapplicable, Equal, Probe(std.sys.Command) }
+
+fn ancestry(t: Tree, primary: Tree) -> Ancestry {
+    if t.branch.is_empty() || !can_compare_primary(t, primary) { return .Inapplicable }
+    if t.head == primary.head { return .Equal }
+    .Probe(probe(t.repo, ["merge-base", "--is-ancestor", t.head.clone(), primary.head.clone()]))
+}
+
+fn ancestry_result(out: std.sys.BytesOutput) -> Option<bool> {
+    if out.timed_out || out.truncated { return .None }
+    match out.status {
+        .Code(0) => .Some(true),
+        .Code(1) => .Some(false),
+        _ => .None,
+    }
 }
 
 // Input order is stable even when Git finishes out of order. A failed slot
@@ -225,9 +243,13 @@ fn check_rows(mut result: Scan) needs { std.sys.Process } {
         if t.missing { continue }
         let check = Checks { row: i, status: queries.len() }
         queries.push(status_probe(t.path))
-        if ancestry(t, result.trees[primary]) is .Some(cmd) {
-            check.compare = .Some(queries.len())
-            queries.push(move cmd)
+        match ancestry(t, result.trees[primary]) {
+            .Inapplicable => result.trees[i].behind = .None,
+            .Equal => result.trees[i].behind = .Some(false),
+            .Probe(cmd) => {
+                check.compare = .Some(queries.len())
+                queries.push(move cmd)
+            },
         }
         checks.push(move check)
     }
@@ -235,14 +257,10 @@ fn check_rows(mut result: Scan) needs { std.sys.Process } {
     for check in checks {
         let i = check.row
         result.trees[i].changes = if check.status < outputs.len() { change_count(outputs[check.status]) } else { .None }
-        result.trees[i].behind = false
         let failed = result.trees[i].changes.is_none()
         if check.compare is .Some(j) {
-            if j >= outputs.len() || (outputs[j].status != .Code(0) && outputs[j].status != .Code(1)) {
-                failed = true
-            } else {
-                result.trees[i].behind = outputs[j].status == .Code(0)
-            }
+            result.trees[i].behind = if j < outputs.len() { ancestry_result(outputs[j]) } else { .None }
+            if result.trees[i].behind.is_none() { failed = true }
         }
         if failed { result.failures.push(result.trees[i].path.clone()) }
     }
@@ -296,12 +314,11 @@ struct CheckoutInfo {
     behind: Option<bool>,
 }
 
-fn info(t: Tree, compared: bool = false) -> CheckoutInfo {
+fn info(t: Tree) -> CheckoutInfo {
     let claim = t.claim()
     CheckoutInfo {
         repo: t.repo.clone(), path: t.path.clone(), branch: t.branch.clone(), head: t.head.clone(),
         primary: t.primary(), detached: t.branch.is_empty(), locked: t.locked(), owner: move claim.owner, reserved: move claim.reserved,
-        missing: t.missing, changes: t.changes,
-        behind: if compared && !t.primary() && !t.branch.is_empty() && !t.missing { .Some(t.behind) } else { .None },
+        missing: t.missing, changes: t.changes, behind: t.behind,
     }
 }

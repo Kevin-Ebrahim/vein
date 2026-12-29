@@ -92,12 +92,10 @@ fn check_checkout(mut selected: Tree) -> Inspection needs { std.sys.Process, std
         }
         let link: Option<std.sys.Stat> = .None
         if !row.primary() { link = .Some(linked_metadata(row)?) }
-        let compared = false
-        if !row.unborn() && !row.primary() && trees[0].primary() {
+        if can_compare_primary(row, trees[0]) {
             let delta = distance(row, trees[0].head)
             if delta is .Some(d) {
-                compared = true
-                selected.behind = !row.branch.is_empty() && d.ahead == 0 && d.behind > 0
+                if !row.branch.is_empty() { selected.behind = .Some(d.ahead == 0 && d.behind > 0) }
             } else { data.unavailable.push("primary") }
             data.primary = .Some(Comparison { name: trees[0].label(), distance: move delta })
         }
@@ -111,11 +109,11 @@ fn check_checkout(mut selected: Tree) -> Inspection needs { std.sys.Process, std
             data.unavailable.push("files")
             data.removal_blocker = .Some(Problem { code: "unknown", message: "Cannot read Git status" })
         }
-        data.checkout = info(selected, compared)
+        data.checkout = info(selected)
         return data
     }
     selected.changes = .None
-    selected.behind = false
+    selected.behind = .None
     fail checkout_changed(selected.path)
 }
 

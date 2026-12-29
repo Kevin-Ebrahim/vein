@@ -3,14 +3,14 @@ namespace vein
 test "a late status result cannot replace a refreshed or inspected checkout" {
     let b = Browser { root: "/dev", trees: [Tree { repo: "/dev/sample", path: "/dev/sample" }] }
     let _ = b.pending.insert(0)
-    let _ = apply_update(mut b, .Checked { generation: 0, index: 0, changes: .Some(3), behind: false })
+    let _ = apply_update(mut b, .Checked { generation: 0, index: 0, changes: .Some(3), behind: .None })
     assert b.trees[0].changes == .Some(3)
-    let _ = apply_update(mut b, .Checked { generation: 0, index: 0, changes: .Some(0), behind: true })
-    assert b.trees[0].changes == .Some(3) && !b.trees[0].behind
+    let _ = apply_update(mut b, .Checked { generation: 0, index: 0, changes: .Some(0), behind: .Some(true) })
+    assert b.trees[0].changes == .Some(3) && b.trees[0].behind.is_none()
     b.generation += 1
     let _ = b.pending.insert(0)
-    let _ = apply_update(mut b, .Checked { generation: 0, index: 0, changes: .Some(0), behind: true })
+    let _ = apply_update(mut b, .Checked { generation: 0, index: 0, changes: .Some(0), behind: .Some(true) })
     assert b.trees[0].changes == .Some(3) && b.pending.contains(0)
     b.trees.clear()
-    let _ = apply_update(mut b, .Checked { generation: 0, index: 0, changes: .Some(0), behind: true })
+    let _ = apply_update(mut b, .Checked { generation: 0, index: 0, changes: .Some(0), behind: .Some(true) })
 }

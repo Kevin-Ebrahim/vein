@@ -89,3 +89,54 @@ test "porcelain keeps paths intact and recognises detached, locked and stale ent
     assert ts[1].lock == .Some("reason") && ts[1].label() == "detached"
     assert ts[2].missing
 }
+
+test "behind needs a committed branch and a committed primary checkout" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-unborn")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        let path = temp.join("linked")?
+        init_repo(repo)?
+        assert create_tree(checkout(repo)?, "topic", path).is_empty()
+        let options = cli.parse<Options>(["list", "--json"])?
+        let initial = std.json.decode<Envelope<Listing>>(list_command(options, repo)?.out)?
+        assert initial.data.worktrees[1].behind == .Some(false)
+        assert ok(git(path, ["switch", "--orphan", "fresh"])?)
+        let linked = std.json.decode<Envelope<Listing>>(list_command(options, repo)?.out)?
+        assert linked.ok && linked.data.worktrees[1].behind.is_none()
+        let orphan = checkout(path)?
+        let review = review_row(orphan)
+        assert review.checkout.behind.is_none() && review.removal_blocker is .Some(e) && e.code == "unborn"
+        let req = Request { source: .Ensure, branch: "fresh", path: path.clone() }
+        assert (try provision(checkout(repo)?, req, true)) is .Err(e) && e.code == "unborn"
+        assert ok(git(repo, ["switch", "--orphan", "empty"])?)
+        let neither = std.json.decode<Envelope<Listing>>(list_command(options, repo)?.out)?
+        assert neither.ok && neither.data.worktrees[1].behind.is_none()
+        assert ok(git(path, ["switch", "topic"])?)
+        let primary = std.json.decode<Envelope<Listing>>(list_command(options, repo)?.out)?
+        assert primary.ok && primary.data.worktrees[1].behind.is_none()
+        let topic = checkout(path)?
+        let details = inspect_checkout(mut topic, false)?
+        assert details.primary.is_none() && details.unavailable.is_empty() && details.checkout.behind.is_none()
+        assert !review_row(topic).candidate()
+    }
+}
+
+test "a bare repository has no primary checkout for ancestry" {
+    provide { std.sys.Host } {
+        assert !redirected_git()
+        let temp = std.r#test.TempDir.with_prefix("vein-bare")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        let bare = temp.join("bare.git")?
+        let path = temp.join("linked")?
+        init_repo(repo)?
+        assert ok(git(repo, ["clone", "--bare", repo.clone(), bare.clone()])?)
+        assert ok(git(bare, ["worktree", "add", path.clone(), "main"])?)
+        let options = cli.parse<Options>(["list", "--json"])?
+        let result = std.json.decode<Envelope<Listing>>(list_command(options, path)?.out)?
+        assert result.ok && result.data.worktrees.len() == 1
+        assert result.data.worktrees[0].behind.is_none()
+    }
+}

@@ -14,7 +14,7 @@ fn list_command(o: Options, root: str) -> Reply needs { std.sys.Fs, std.sys.Proc
     let text = ""
     for t in scan_result.trees {
         if o.json {
-            data.worktrees.push(info(t, !o.fast && !data.failures.contains(t.path)))
+            data.worktrees.push(info(t))
         } else {
             text.push(display("${t.name()}  ${t.label()}  ${t.summary()}  ${t.path}"))
             text.push("\n")
