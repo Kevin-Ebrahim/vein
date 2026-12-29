@@ -1,0 +1,43 @@
+# Vein
+
+A keyboard-driven Git worktree manager written in Blood. Vein reads Git's worktree registry on each scan and keeps no separate database.
+
+## Run
+
+Build with Blood 0.0.26 and Git on Linux. The package pins the compiler and its dependencies.
+
+```sh
+blood build --dev
+./vein                    # Browse ~/Dev
+./vein ~/Dev/pleat        # Focus on a single checkout and its worktrees
+./vein list ~/Dev         # Print a plain-text inventory
+```
+
+Pass a repository or a directory containing repositories up to two levels deep. Discovery skips hidden directories, node_modules and worktrees folders. Git supplies the linked checkouts, including those outside the search root. Only open trusted repositories. Git can run local hooks and filters.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| ↑ ↓ or j k | Move the selection |
+| g / G | Jump to the first or last result |
+| / | Filter by repository, branch or path. Enter accepts and Esc clears |
+| Enter | Open the checkout in Neovim |
+| t | Start a shell in the checkout. Use exit to return to the original shell |
+| n | Create a branch and worktree from the selected commit |
+| d | Request removal. Only y confirms |
+| s | Measure disk usage with du |
+| r | Rescan and keep the selection if possible |
+| ? / q | Show help or quit |
+
+The change count is the number of Git status entries with rename detection off. An untracked directory can count as one entry. A merged label means the linked commit is a strict ancestor of the primary checkout's current commit. Vein does not contact a remote or check PR status.
+
+New branches such as `feat/search` go under `~/Dev/worktrees/<repo>/feat-search`. The new checkout starts at the selected commit and excludes uncommitted changes. Existing branches and destinations are left alone. If the primary checkout has a `.worktreeinclude`, Vein calls the optional `t3-worktree-include` helper. A helper failure leaves the new checkout in place.
+
+Removal keeps the branch. Vein refuses primary, locked, detached, missing and dirty checkouts. After confirmation it checks the registration, branch and commit again, checks for ignored and untracked files, then asks Git to remove the checkout without force. A checkout marked clean can still contain ignored files and be protected.
+
+## Explore the Blood code
+
+Start with `parse_trees` in `inventory.blood`. It turns Git's NUL-delimited records into rows without touching the filesystem. Compare it with `scan`, whose typed effects declare filesystem and process access. The keyboard handler and renderer live in `browser.blood`, Git operations in `actions.blood`, and terminal setup and launching in `main.blood`.
+
+Run `blood test` for parser, filtering, rendering and worktree tests. The end-to-end test creates a temporary Git repository. Run `blood check` and `blood lint` to check the whole package.

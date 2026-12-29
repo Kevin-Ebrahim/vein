@@ -29,7 +29,7 @@ fn git(dir: str, words: Vec<str>) -> std.sys.Output needs { std.sys.Process } fa
     let cmd = std.sys.command("git")
     std.sys.in_dir(mut cmd, dir)
     std.sys.arg(mut cmd, "--no-optional-locks")
-    for word in words { std.sys.arg(mut cmd, word.clone()) }
+    for word in words { std.sys.arg(mut cmd, word) }
     std.sys.Process.run_status(cmd)?
 }
 
@@ -101,7 +101,7 @@ fn scan(root: str) -> Vec<Tree> needs { std.sys.Process, std.sys.Fs } {
             let row = t.clone()
             if !row.missing {
                 row.status = changes(row.path)
-                if row.path != row.repo && !row.branch.is_empty() && !base.is_empty() {
+                if row.head != base && row.path != row.repo && !row.branch.is_empty() && !base.is_empty() {
                     if (try git(dir, ["merge-base", "--is-ancestor", row.head.clone(), base.clone()])) is .Ok(out) {
                         row.merged = ok(out)
                     }
@@ -122,4 +122,12 @@ test "porcelain keeps paths intact and recognises detached, locked and stale ent
     assert ts[1].path == "/two\nlines "
     assert ts[1].locked && ts[1].label() == "detached"
     assert ts[2].missing
+}
+
+// These override the checkout chosen by the child's working directory.
+fn redirected_git() -> bool needs { std.sys.Env } {
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] {
+        if std.sys.Env.var(key).is_some() { return true }
+    }
+    false
 }

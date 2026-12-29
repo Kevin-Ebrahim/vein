@@ -1,7 +1,7 @@
 namespace vein
 
 @derive(Copy)
-enum Mode { Browse, Search }
+enum Mode { Browse, Search, New, Confirm, Help }
 
 @derive(Copy)
 enum Msg { Redraw }
@@ -15,6 +15,7 @@ struct Browser {
     query: str = "",
     note: str = "",
     launch: str = "",
+    branch: str = "",
 }
 
 fn filter(mut b: Browser, preferred: str) {
@@ -36,10 +37,48 @@ fn backspace(mut s: str) {
     }
 }
 
-fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action needs { std.sys.Process, std.sys.Fs } {
+fn reload(mut b: Browser, selected: str) needs { std.sys.Process, std.sys.Fs } {
+    b.trees = scan(b.root)
+    filter(mut b, selected)
+}
+
+fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let .Key { code, mods, kind, .. } = ev else { return .None }
     if kind == terminal.KEY_RELEASE || (mods != 0 && mods != terminal.MOD_SHIFT) { return .None }
     b.note = ""
+    if b.mode is .Help { b.mode = .Browse; return .Redraw }
+    if b.mode is .Confirm {
+        b.mode = .Browse
+        if code == 'y' && kind == terminal.KEY_PRESS {
+            let t = b.trees[b.visible[b.cursor]]
+            b.note = remove_tree(t)
+            if b.note.is_empty() {
+                b.note = "Removed checkout · kept ${t.branch}"
+                b.query = ""
+                let repo = t.repo.clone()
+                reload(mut b, repo)
+            }
+        }
+        return .Redraw
+    }
+    if b.mode is .New {
+        if code == terminal.KEY_ESCAPE { b.mode = .Browse }
+        else if code == terminal.KEY_BACKSPACE { backspace(mut b.branch) }
+        else if code == terminal.KEY_ENTER {
+            let t = b.trees[b.visible[b.cursor]]
+            let home = std.sys.Env.var("HOME") ?? ""
+            if !home.starts_with("/") { b.note = "HOME must be absolute"; return .Redraw }
+            let path = destination(home, t.name(), b.branch)
+            b.note = create_tree(t, b.branch, path)
+            if b.note.is_empty() {
+                b.note = include_files(t, path)
+                b.mode = .Browse
+                b.query = ""
+                reload(mut b, path)
+            }
+        } else if code >= 32 && code <= 0x10ffff { b.branch.push_scalar(code) }
+        return .Redraw
+    }
     if b.mode is .Search {
         if code == terminal.KEY_ENTER { b.mode = .Browse; return .Redraw }
         if code == terminal.KEY_ESCAPE { b.mode = .Browse; b.query = "" }
@@ -49,16 +88,27 @@ fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action needs { std.sys.Proc
         return .Redraw
     }
     if code == 'q' { return .Quit }
+    if code == '?' { b.mode = .Help; return .Redraw }
     if code == '/' { b.mode = .Search; return .Redraw }
-    if code == terminal.KEY_ESCAPE { b.query = ""; filter(mut b, ""); return .Redraw }
+    if code == terminal.KEY_ESCAPE && !b.query.is_empty() {
+        let preferred = if b.visible.is_empty() { "" } else { b.trees[b.visible[b.cursor]].path.clone() }
+        b.query = ""
+        filter(mut b, preferred)
+        return .Redraw
+    }
     if code == 'r' {
         let path = if b.visible.is_empty() { "" } else { b.trees[b.visible[b.cursor]].path.clone() }
-        b.trees = scan(b.root)
-        filter(mut b, path)
+        reload(mut b, path)
         return .Redraw
     }
     if b.visible.is_empty() { return .Redraw }
-    if code == 'j' || code == terminal.KEY_DOWN {
+    if code == 'n' { b.branch = ""; b.mode = .New }
+    else if code == 's' { b.note = disk_usage(b.trees[b.visible[b.cursor]].path) }
+    else if code == 'd' {
+        b.note = removal_block(b.trees[b.visible[b.cursor]])
+        if b.note.is_empty() { b.mode = .Confirm }
+    }
+    else if code == 'j' || code == terminal.KEY_DOWN {
         if b.cursor + 1 < b.visible.len() { b.cursor += 1 }
     } else if code == 'k' || code == terminal.KEY_UP {
         if b.cursor > 0 { b.cursor -= 1 }
@@ -80,7 +130,8 @@ fn draw(b: Browser, mut v: tui.View<Msg>) {
     let count = b.visible.len()
     let position = if count == 0 { 0u64 } else { b.cursor + 1 }
     let room = if height > 7 { height - 7 } else { 1u64 }
-    let start = if position > room { position - room } else { 0u64 }
+    let last_start = if count > room { count - room } else { 0u64 }
+    let start = if b.cursor > room / 2 { std.num.min(last_start, b.cursor - room / 2) } else { 0u64 }
     let end = std.num.min(count, start + room)
     let repo_width: u16 = std.num.min(25u16, width / 3)
     let status_width: u16 = if width >= 68 { 22 } else { 12 }
@@ -92,36 +143,55 @@ fn draw(b: Browser, mut v: tui.View<Msg>) {
         }
         v.spacer(.Fill, .Fixed(1))
         v.col(.{ width: .Fill, height: .Fill, clip: true }) { mut v =>
-            if count == 0 {
-                v.text(if b.trees.is_empty() { " No Git worktrees found" } else { " No matching worktrees" }, .{ dim: true })
-            }
-            for i in start..end {
-                let t = b.trees[b.visible[i]]
-                let selected = i == b.cursor
-                let first = i == start || b.trees[b.visible[i-1]].repo != t.repo
-                let name = if first { display(t.name()) } else { "  └" }
-                let bg = if selected { ui.tokens.PackedColor.hex(0x352836) } else { ui.tokens.PackedColor.default() }
-                let ink = if selected { accent } else { ui.tokens.PackedColor.default() }
-                let state_color = if t.status == "clean" && !t.missing { ui.tokens.PackedColor.hex(0x7ac9a8) } else { ui.tokens.PackedColor.hex(0xeabe79) }
-                v.row(.{ width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
-                    v.text(if selected { " › " } else { "   " }, .{ foreground: accent, bold: true })
-                    v.text(name, .{ width: .Fixed(repo_width), foreground: ink, bold: first })
-                    v.text(" ${display(t.label())}", .{ width: .Fill, bold: selected, foreground: ink })
-                    v.text(" ${t.summary()}", .{ width: .Fixed(status_width), foreground: state_color })
+            if b.mode is .Help {
+                v.text(" ↑ ↓  j k    Move     g / G    First / last")
+                v.text(" /   Search by repository, branch or path")
+                v.text(" ↵   Open Neovim      t   Open shell")
+                v.text(" n   New branch from selected commit")
+                v.text(" d   Remove checkout and keep branch")
+                v.text(" s   Disk usage       r   Refresh")
+                v.text(" q   Quit             esc Clear search")
+            } else {
+                if count == 0 {
+                    v.text(if b.trees.is_empty() { " No Git worktrees found" } else { " No matching worktrees" }, .{ dim: true })
+                }
+                for i in start..end {
+                    let t = b.trees[b.visible[i]]
+                    let selected = i == b.cursor
+                    let first = i == start || b.trees[b.visible[i-1]].repo != t.repo
+                    let last = i + 1 == end || b.trees[b.visible[i+1]].repo != t.repo
+                    let name = if first { display(t.name()) } else if last { "  └" } else { "  ├" }
+                    let bg = if selected { ui.tokens.PackedColor.hex(0x352836) } else { ui.tokens.PackedColor.default() }
+                    let ink = if selected { accent } else { ui.tokens.PackedColor.default() }
+                    let state_color = if t.status == "clean" && !t.missing { ui.tokens.PackedColor.hex(0x7ac9a8) } else { ui.tokens.PackedColor.hex(0xeabe79) }
+                    v.row(.{ width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
+                        v.text(if selected { " › " } else { "   " }, .{ foreground: accent, bold: true })
+                        v.text(name, .{ width: .Fixed(repo_width), foreground: ink, bold: first })
+                        v.text(" ${display(t.label())}", .{ width: .Fill, bold: selected, foreground: ink })
+                        v.text(if width >= 68 { " ${t.summary()}" } else if t.locked { " locked" } else if t.missing { " missing" } else { " ${t.status}" }, .{ width: .Fixed(status_width), foreground: state_color })
+                    }
                 }
             }
         }
         v.spacer(.Fill, .Fixed(1))
         let detail = if count == 0 { "" } else { display(b.trees[b.visible[b.cursor]].path) }
-        v.text(" $detail", .{ width: .Fill, height: .Fixed(1), foreground: subtle, cut: .Left })
-        if b.mode is .Search {
-            v.text(" / ${b.query}▏", .{ foreground: accent, width: .Fill })
+        v.text(if b.mode is .New && !b.note.is_empty() { " ${display(b.note)}" } else { " $detail" }, .{ width: .Fill, height: .Fixed(1), foreground: subtle, cut: .Left })
+        if b.mode is .Help {
+            v.text(" Press any key to return", .{ foreground: accent })
+        } else if b.mode is .New {
+            v.text(" New branch  ${b.branch}▏", .{ width: .Fill, cut: .Left, foreground: accent })
+        } else if b.mode is .Confirm {
+            v.text(" Remove checkout?  y yes · esc cancel", .{ foreground: accent, bold: true, width: .Fill })
+        } else if b.mode is .Search {
+            v.text(" / ${b.query}▏", .{ foreground: accent, width: .Fill, cut: .Left })
         } else if !b.note.is_empty() {
             v.text(" ${display(b.note)}", .{ foreground: accent, width: .Fill })
         } else if !b.query.is_empty() {
             v.text(" /${b.query}    esc clear   ↵ nvim   t shell   q quit", .{ foreground: accent })
         } else {
-            v.text(" ↑↓ move   / search   ↵ nvim   t shell   r refresh   q quit", .{ bold: true, width: .Fill })
+            let keys = if width >= 78 { " ↑↓ move   / search   ↵ nvim   t shell   n new   d remove   ? help   q quit" }
+                else { " / search   ↵ nvim   ? help   q quit" }
+            v.text(keys, .{ bold: true, width: .Fill })
         }
     }
 }
