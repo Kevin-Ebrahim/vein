@@ -20,6 +20,22 @@ fn launch(dir: str, app: str) -> u8 needs { std.sys.Env, std.sys.Process } fails
     if result is .Code(code) { code } else { 1 }
 }
 
+// Git lists the primary first even when the user opened a linked checkout.
+fn focus_startup(mut b: Browser, explicit_root: str, cwd: str) {
+    let preferred = ""
+    for t in b.trees {
+        if t.missing { continue }
+        if t.path == explicit_root {
+            preferred = t.path.clone()
+            break
+        }
+        if t.path.len() > preferred.len() && (t.path == cwd || std.path.is_under_in(.Posix, cwd, t.path)) {
+            preferred = t.path.clone()
+        }
+    }
+    filter(mut b, preferred)
+}
+
 fn run() -> u8 needs { std.tasks.Tasks, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
     let json = flag_requested(args, "--json")
@@ -58,7 +74,8 @@ fn run() -> u8 needs { std.tasks.Tasks, terminal.TermWakeSys, std.os.Libc, std.o
     }
     let result = inventory(root, true)
     let b = Browser { root: move root, home: move home, failures: result.failures.len(), trees: move result.trees }
-    filter(mut b, "")
+    let explicit_root = if o.repo.is_some() || !operands.is_empty() { std.sys.Fs.resolve(b.root) ?? "" } else { "" }
+    focus_startup(mut b, explicit_root, std.sys.Fs.resolve(".") ?? "")
     if browse(mut b) != 0 { return 1 }
     if b.launch.is_empty() { return 0 }
     launch(b.trees[b.visible[b.cursor]].path, b.launch)?
